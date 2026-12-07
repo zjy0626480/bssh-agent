@@ -1,0 +1,768 @@
+"""web_search：多后端并行搜索 + 查询扩展 + RRF 融合（虚拟机版）。
+
+支持的后端：
+  bing          cn.bing.com，中文索引
+  bing-global   www.bing.com，国际索引
+  duckduckgo    html.duckduckgo.com（部分网络不可达，会自动标记失败）
+  tavily        Tavily Search API（需要 .env 里的 TAVILY_API_KEY）
+
+相对单后端搜索，这里做了五层增强：
+  1. 查询扩展     把「X 是什么时候发布的」拆出核心词，多路并行扩大召回
+  2. 时效性过滤   问题含「最新/今天/新闻」时，Tavily 走 news 主题近 30 天
+  3. 结果去噪     剔除广告位、正文为空的条目
+  4. 站点限流     同一域名最多占 2 条，避免一个站刷满结果页
+  5. 结果缓存     同一问题 5 分钟内重复提问直接命中缓存
+
+所有后端并行执行，按归一化 URL 去重，用 Reciprocal Rank Fusion（RRF）
+融合排序，并记录每个后端的耗时、条数和错误，方便展示“多后端融合”的过程。
+
+用法：
+    from web_search import search, describe_backends, format_results
+    report = search("Python 3.13 发布时间", limit=5)
+"""
+
+from __future__ import annotations
+
+import base64
+import os
+import re
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from pathlib import Path
+from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
+
+import requests
+from lxml import html as LH
+
+USER_AGENT = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36 dsh-tui-agent/0.3"
+)
+
+BING_CN_URL = "https://cn.bing.com/search"
+BING_GLOBAL_URL = "https://www.bing.com/search"
+DDG_URL = "https://html.duckduckgo.com/html/"
+
+DEFAULT_BACKENDS = "bing,bing-global,tavily"
+RRF_K = 60
+TRACKING_PARAMS = {"fbclid", "gclid", "msclkid", "ref", "ref_src", "spm", "from"}
+
+# 同一域名在最终结果里最多占几条
+MAX_PER_HOST = 2
+# 缓存有效期（秒），设 0 关闭
+CACHE_TTL = int(os.environ.get("DSH_SEARCH_CACHE_TTL", "300") or 0)
+
+# 广告位/低质区块的标签特征
+AD_MARKERS = ("b_ad", "b_adlast", "b_ans", "ads")
+
+# 时效性意图词：命中后让 Tavily 走 news 主题
+FRESH_WORDS = (
+    "最新", "最近", "今天", "今日", "昨天", "本周", "这周", "本月", "刚刚",
+    "实时", "新闻", "快讯", "近期", "latest", "today", "news", "now",
+)
+
+# 「什么时候发布的」这类说法，抽掉后补一个高召回的核心词
+TIME_NOISE = (
+    "是什么时候发布的", "什么时候发布的", "什么时候上市的", "什么时候出的",
+    "何时发布", "发布时间", "发布日期", "上线时间", "上市时间",
+)
+TIME_HINT = "发布时间"
+
+# 正文为空的结果直接丢掉的判定阈值
+MIN_SNIPPET_CHARS = 12
+
+_CACHE: dict[tuple, tuple[float, dict]] = {}
+
+
+def load_env() -> None:
+    """读取项目 .env，不覆盖已有的环境变量。
+
+    以前只读 plugins/.env，而密钥实际放在项目根的 .env，导致 Tavily 一直报
+    "未配置 TAVILY_API_KEY"、多后端退化成一个。这里复用 core 的路径规则，
+    再保留插件目录兜底。
+    """
+    try:
+        from core.config import load_env_file
+
+        load_env_file()
+    except Exception:  # core 不可用时（单独拷走插件）退回旧逻辑
+        pass
+
+    env_file = Path(__file__).with_name(".env")
+    if not env_file.exists():
+        return
+    for raw in env_file.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        name, value = line.split("=", 1)
+        os.environ.setdefault(name.strip(), value.strip().strip('"').strip("'"))
+
+
+# ---------------- 查询处理 ----------------
+
+def _clean(text: str) -> str:
+    return " ".join((text or "").split())
+
+
+def expand_queries(query: str) -> list[str]:
+    """把长问句拆出一个更利于搜索引擎命中的核心查询。
+
+    「Python 3.13 是什么时候发布的？」→ ["Python 3.13 是什么时候发布的？", "Python 3.13 发布时间"]
+    只有一个变体时不会重复请求。
+    """
+    original = _clean(query).strip("？?。.！!，, ")
+    if not original:
+        return []
+
+    base = original
+    hint = ""
+    for phrase in TIME_NOISE:
+        if phrase in base:
+            base = base.replace(phrase, " ")
+            hint = TIME_HINT
+            break
+
+    base = _clean(base).strip("？?。.！!，, 、")
+    if not hint or not base or len(base) < 2:
+        return [original]
+
+    variant = _clean(f"{base} {hint}")
+    if variant == original:
+        return [original]
+    return [original, variant]
+
+
+def is_fresh_query(query: str) -> bool:
+    lowered = (query or "").lower()
+    return any(word in lowered for word in FRESH_WORDS)
+
+
+# ---------------- URL 与文本工具 ----------------
+
+def _normalise_url(url: str) -> str:
+    """去重用：去掉锚点、跟踪参数和结尾斜杠。"""
+    try:
+        parsed = urlsplit(url)
+    except ValueError:
+        return url.strip().lower()
+    if not parsed.scheme or not parsed.netloc:
+        return url.strip().lower()
+    query = [
+        (key, value)
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if not key.lower().startswith("utm_") and key.lower() not in TRACKING_PARAMS
+    ]
+    path = parsed.path.rstrip("/") or "/"
+    return urlunsplit(
+        (parsed.scheme.lower(), parsed.netloc.lower(), path, urlencode(query), "")
+    )
+
+
+def _host(url: str) -> str:
+    try:
+        host = urlparse(url).netloc.lower()
+    except ValueError:
+        return ""
+    return host[4:] if host.startswith("www.") else host
+
+
+def _unwrap_bing(href: str) -> str:
+    """Bing 有时用 /ck/a?u=a1<base64> 包装真实地址。"""
+    if not href:
+        return ""
+    parsed = urlparse(href)
+    if parsed.netloc.endswith("bing.com") and parsed.path.startswith("/ck/a"):
+        encoded = parse_qs(parsed.query).get("u", [""])[0]
+        if encoded.startswith("a1"):
+            body = encoded[2:]
+            padding = "=" * (-len(body) % 4)
+            try:
+                return base64.urlsafe_b64decode(body + padding).decode(
+                    "utf-8", "ignore"
+                )
+            except Exception:
+                return href
+    return href
+
+
+def _unwrap_ddg(href: str) -> str:
+    parsed = urlparse(href)
+    if parsed.netloc.endswith("duckduckgo.com") and parsed.path == "/l/":
+        target = parse_qs(parsed.query).get("uddg", [""])[0]
+        return target or href
+    if href.startswith("//"):
+        return "https:" + href
+    return href
+
+
+def _decode_html(raw: bytes, header_encoding: str | None) -> str:
+    """显式解码：lxml 直接吃 bytes 时可能按 Latin-1 解，中文会变乱码。"""
+    candidates = []
+    if header_encoding and header_encoding.lower() not in (
+        "iso-8859-1",
+        "latin-1",
+        "ascii",
+    ):
+        candidates.append(header_encoding)
+    candidates.append("utf-8")
+    for encoding in candidates:
+        try:
+            return raw.decode(encoding)
+        except (UnicodeDecodeError, LookupError):
+            continue
+    match = re.search(rb'charset=["\']?([A-Za-z0-9_-]+)', raw[:4096])
+    if match:
+        try:
+            return raw.decode(match.group(1).decode("ascii", "ignore"))
+        except (UnicodeDecodeError, LookupError):
+            pass
+    return raw.decode("gb18030", errors="replace")
+
+
+def _get(url: str, params: dict, timeout: float, retries: int = 1) -> requests.Response:
+    """带一次重试：搜索引擎偶发返回空壳页或 5xx，重试比直接判失败更稳。
+
+    重试时把读超时砍短——首次已经等满 timeout，再等一次会把整轮检索拖到 2 倍。
+    """
+    headers = {
+        "User-Agent": USER_AGENT,
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    last_exc: Exception | None = None
+    for attempt in range(retries + 1):
+        read_timeout = timeout if attempt == 0 else min(timeout, 5.0)
+        try:
+            response = requests.get(
+                url,
+                params=params,
+                headers=headers,
+                timeout=(4, read_timeout),
+                allow_redirects=True,
+            )
+            response.raise_for_status()
+            if len(response.content) < 1500 and attempt < retries:
+                time.sleep(0.3)  # 空壳页，稍等再试
+                continue
+            return response
+        except requests.RequestException as exc:
+            last_exc = exc
+            if attempt < retries:
+                time.sleep(0.4)
+    if last_exc is None:
+        raise RuntimeError(f"请求失败：{url}")
+    raise last_exc
+
+
+# ---------------- 相关性打分 ----------------
+
+def _query_terms(query: str) -> set[str]:
+    """英文按词、中文按 2-gram 切，用于粗略判断结果是否切题。"""
+    lowered = (query or "").lower()
+    terms = set(re.findall(r"[a-z0-9][a-z0-9._+-]*", lowered))
+    for run in re.findall(r"[\u4e00-\u9fff]+", lowered):
+        if len(run) == 1:
+            terms.add(run)
+        else:
+            terms.update(run[i : i + 2] for i in range(len(run) - 1))
+    return {term for term in terms if len(term) >= 2 or term.isdigit()}
+
+
+def _relevance(terms: set[str], item: dict) -> float:
+    """0~1 的相关度：标题命中权重最高，其次摘要，最后 URL。"""
+    if not terms:
+        return 0.0
+    title = (item.get("title") or "").lower()
+    snippet = (item.get("snippet") or "").lower()
+    url = (item.get("url") or "").lower()
+    hit = 0
+    for term in terms:
+        if term in title:
+            hit += 2
+        elif term in snippet:
+            hit += 1
+        elif term in url:
+            hit += 1
+    return min(1.0, hit / (len(terms) * 2))
+
+
+# ---------------- 后端实现 ----------------
+
+def _parse_bing(text: str, limit: int) -> list[dict]:
+    tree = LH.fromstring(text)
+    items: list[dict] = []
+    nodes = tree.xpath(
+        '//li[contains(concat(" ", normalize-space(@class), " "), " b_algo ")]'
+    )
+    for node in nodes:
+        classes = (node.get("class") or "").lower()
+        if any(marker in classes for marker in AD_MARKERS):
+            continue  # 广告位直接跳过
+        anchors = node.xpath(".//h2/a[@href]") or node.xpath(".//h3/a[@href]")
+        if not anchors:
+            continue
+        anchor = anchors[0]
+        title = _clean(anchor.text_content())
+        url = _unwrap_bing(anchor.get("href", ""))
+        if not title or not url.startswith("http"):
+            continue
+        snippet = _clean(" ".join(node.xpath(".//p//text()")))
+        items.append({"title": title, "url": url, "snippet": snippet[:300]})
+        if len(items) >= limit:
+            break
+    return items
+
+
+def _search_bing(query: str, limit: int, timeout: float, fresh: bool = False) -> list[dict]:
+    params = {"q": query, "setlang": "zh-hans", "ensearch": "0"}
+    if fresh:
+        params["qft"] = "sortbydate"  # 让中文索引偏向最新页面
+    response = _get(BING_CN_URL, params, timeout)
+    items = _parse_bing(_decode_html(response.content, response.encoding), limit)
+    if not items:
+        raise RuntimeError("Bing 中文索引没有解析到结果")
+    return items
+
+
+def _search_bing_global(
+    query: str, limit: int, timeout: float, fresh: bool = False
+) -> list[dict]:
+    params = {"q": query, "setlang": "en"}
+    if fresh:
+        params["qft"] = "sortbydate"
+    response = _get(BING_GLOBAL_URL, params, timeout)
+    items = _parse_bing(_decode_html(response.content, response.encoding), limit)
+    if not items:
+        raise RuntimeError("Bing 国际索引没有解析到结果")
+    return items
+
+
+def _search_duckduckgo(
+    query: str, limit: int, timeout: float, fresh: bool = False
+) -> list[dict]:
+    response = _get(DDG_URL, {"q": query, "kl": "cn-zh"}, timeout)
+    tree = LH.fromstring(_decode_html(response.content, response.encoding))
+    items: list[dict] = []
+    for node in tree.xpath('//div[contains(@class, "result")]'):
+        classes = (node.get("class") or "").lower()
+        if "result--ad" in classes:
+            continue
+        anchors = node.xpath('.//a[contains(@class, "result__a")][@href]')
+        if not anchors:
+            continue
+        anchor = anchors[0]
+        title = _clean(anchor.text_content())
+        url = _unwrap_ddg(anchor.get("href", ""))
+        if not title or not url.startswith("http"):
+            continue
+        snippet_nodes = node.xpath('.//a[contains(@class, "result__snippet")]')
+        snippet = _clean(snippet_nodes[0].text_content()) if snippet_nodes else ""
+        items.append({"title": title, "url": url, "snippet": snippet[:300]})
+        if len(items) >= limit:
+            break
+    if not items:
+        raise RuntimeError("DuckDuckGo 没有解析到结果")
+    return items
+
+
+def _search_tavily(
+    query: str, limit: int, timeout: float, fresh: bool = False
+) -> list[dict]:
+    load_env()
+    api_key = os.environ.get("TAVILY_API_KEY")
+    if not api_key:
+        raise RuntimeError("未配置 TAVILY_API_KEY")
+    from tavily import TavilyClient
+
+    client = TavilyClient(api_key=api_key)
+    base = dict(max_results=limit, search_depth="basic", timeout=timeout)
+
+    response = None
+    if fresh:
+        # 时效性问题优先抓近 30 天新闻；返回空则退回通用检索
+        try:
+            response = client.search(query, topic="news", days=30, **base)
+        except Exception:
+            response = None
+        if response is not None and not response.get("results"):
+            response = None
+    if response is None:
+        response = client.search(query, **base)
+
+    items = []
+    for row in response.get("results", []):
+        url = row.get("url", "")
+        if not url:
+            continue
+        items.append(
+            {
+                "title": _clean(row.get("title", "")),
+                "url": url,
+                "snippet": _clean(row.get("content", ""))[:300],
+            }
+        )
+    if not items:
+        raise RuntimeError("Tavily 没有返回结果")
+    return items
+
+
+BACKENDS = {
+    "bing": _search_bing,
+    "bing-global": _search_bing_global,
+    "duckduckgo": _search_duckduckgo,
+    "tavily": _search_tavily,
+}
+
+# 只有「轻量 HTML 后端」才跑查询扩展变体：Tavily 本身召回已足够，
+# 再跑一遍只会把整体耗时翻倍。
+MULTI_QUERY_BACKENDS = {"bing", "bing-global", "duckduckgo"}
+
+
+def normalise_backends(value) -> list[str]:
+    if isinstance(value, str):
+        names = [part.strip().lower() for part in value.split(",") if part.strip()]
+    elif isinstance(value, (list, tuple)):
+        names = [str(part).strip().lower() for part in value]
+    else:
+        names = []
+    valid = [name for name in names if name in BACKENDS]
+    return list(dict.fromkeys(valid)) or normalise_backends(DEFAULT_BACKENDS)
+
+
+# ---------------- 主流程 ----------------
+
+def _cache_get(key: tuple) -> dict | None:
+    if CACHE_TTL <= 0:
+        return None
+    hit = _CACHE.get(key)
+    if not hit:
+        return None
+    saved_at, payload = hit
+    if time.time() - saved_at > CACHE_TTL:
+        _CACHE.pop(key, None)
+        return None
+    return payload
+
+
+def _cache_put(key: tuple, payload: dict) -> None:
+    if CACHE_TTL <= 0:
+        return
+    if len(_CACHE) > 128:
+        _CACHE.clear()
+    _CACHE[key] = (time.time(), payload)
+
+
+def search(
+    query: str,
+    limit: int = 5,
+    backends=None,
+    timeout: float = 12.0,
+    use_cache: bool = True,
+) -> dict:
+    """并行请求所有后端（含查询扩展变体），返回融合后的结果和后端报告。"""
+    query = (query or "").strip()
+    if not query:
+        return {
+            "ok": False,
+            "query": query,
+            "queries": [],
+            "results": [],
+            "backends": {},
+            "errors": ["搜索关键词为空"],
+            "elapsed_ms": 0,
+        }
+
+    limit = max(1, min(int(limit or 5), 10))
+    chosen = normalise_backends(
+        backends if backends is not None else os.environ.get("DSH_SEARCH_BACKENDS")
+    )
+    queries = expand_queries(query)
+    fresh = is_fresh_query(query)
+
+    cache_key = (query, limit, tuple(chosen), fresh)
+    if use_cache:
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            payload = dict(cached)
+            payload["cached"] = True
+            payload["elapsed_ms"] = 0
+            return payload
+
+    raw: dict[str, dict[str, list[dict]]] = {}
+    reports: dict[str, dict] = {}
+    errors: list[str] = []
+    started_all = time.perf_counter()
+
+    # 每个 (后端, 查询变体) 一个任务：变体用于扩大召回，不改变单后端的排序语义
+    jobs = []
+    for name in chosen:
+        variants = queries if name in MULTI_QUERY_BACKENDS else queries[:1]
+        jobs.extend((name, q) for q in variants)
+
+    # 注意：不能用 with 管理线程池——as_completed 超时只是"不再等结果"，
+    # with 退出时的 shutdown(wait=True) 仍会阻塞到慢后端跑完（实测能拖到 30s）。
+    pool = ThreadPoolExecutor(max_workers=max(1, len(jobs)))
+    started = {job: time.perf_counter() for job in jobs}
+    try:
+        futures = {
+            pool.submit(BACKENDS[name], q, limit, timeout, fresh): (name, q)
+            for name, q in jobs
+        }
+        try:
+            for future in as_completed(futures, timeout=timeout + 2):
+                name, q = futures[future]
+                elapsed = int((time.perf_counter() - started[(name, q)]) * 1000)
+                try:
+                    items = future.result(timeout=0)
+                except Exception as exc:  # 单个后端失败不影响整体
+                    if q == queries[0]:
+                        message = f"{type(exc).__name__}: {exc}"
+                        errors.append(f"{name}: {message}")
+                        reports[name] = {
+                            "ok": False,
+                            "count": 0,
+                            "ms": elapsed,
+                            "error": message[:200],
+                        }
+                    continue
+                raw.setdefault(name, {})[q] = items
+                if q == queries[0]:
+                    reports[name] = {
+                        "ok": bool(items),
+                        "count": len(items),
+                        "ms": elapsed,
+                        "error": "",
+                    }
+        except Exception:
+            # 整体等待超时：没跑完的后端按超时记录
+            for name, _q in jobs:
+                if name in reports:
+                    continue
+                elapsed = int((time.perf_counter() - started[(name, _q)]) * 1000)
+                reports[name] = {
+                    "ok": False,
+                    "count": 0,
+                    "ms": elapsed,
+                    "error": "整体等待超时",
+                }
+                errors.append(f"{name}: 整体等待超时")
+    finally:
+        # 慢后端留在后台自己收尾，不再阻塞主流程
+        pool.shutdown(wait=False, cancel_futures=True)
+
+    # 按查询变体顺序合并（主查询结果在前），同 URL 只保留第一次出现
+    ranked: dict[str, list[dict]] = {}
+    for name in chosen:
+        bucket: list[dict] = []
+        seen_urls: set[str] = set()
+        for q in queries:
+            for row in raw.get(name, {}).get(q, []):
+                key = _normalise_url(row.get("url", ""))
+                if not key or key in seen_urls:
+                    continue
+                seen_urls.add(key)
+                bucket.append(row)
+        if bucket:
+            ranked[name] = bucket
+
+    for name in chosen:
+        reports.setdefault(
+            name, {"ok": False, "count": 0, "ms": 0, "error": "无结果"}
+        )
+
+    results = fuse(ranked, chosen, limit, query)
+    payload = {
+        "ok": bool(results),
+        "query": query,
+        "queries": queries,
+        "fresh": fresh,
+        "results": results,
+        "backends": reports,
+        "errors": errors,
+        "elapsed_ms": int((time.perf_counter() - started_all) * 1000),
+        "cached": False,
+    }
+    if payload["ok"]:
+        _cache_put(cache_key, payload)
+    return payload
+
+
+BACKEND_FAMILY = {
+    "bing": "bing",
+    "bing-global": "bing",
+    "duckduckgo": "duckduckgo",
+    "tavily": "tavily",
+}
+
+FAMILY_WEIGHTS = {
+    "bing": 1.0,
+    "duckduckgo": 1.0,
+    "tavily": 1.15,  # Tavily 已经做过正文抽取，通常质量更稳
+}
+
+FAMILY_WEIGHTS_FALLBACK = 1.0
+
+
+def _is_homepage(entry: dict) -> bool:
+    """站点首页/门户首页对具体问题几乎没用，排到后面去。"""
+    url = entry.get("url") or ""
+    try:
+        path = urlparse(url).path.strip("/")
+    except ValueError:
+        return False
+    if path:
+        return False
+    title = (entry.get("title") or "").lower()
+    return any(
+        marker in title
+        for marker in ("welcome", "首页", "官方网站", "home page", "百度一下")
+    )
+
+
+def fuse(
+    ranked: dict[str, list[dict]],
+    chosen: list[str],
+    limit: int,
+    query: str = "",
+) -> list[dict]:
+    """RRF 融合 + 轮次交错 + 站点限流。
+
+    - 同一 family（Bing 中文/国际索引属于同一索引家族）只取最好排名计分，
+      避免两个 Bing 结果互相叠加把 Tavily 完全挤掉。
+    - 输出按轮次从各后端各取一条，保证每个可用后端都有代表结果。
+    - 同一域名最多占 MAX_PER_HOST 条，避免单个站点刷满结果。
+    - 第一轮跳过完全不相关的条目和站点首页；数量不够时再放宽，保证有结果。
+    """
+    terms = _query_terms(query)
+    entries: dict[str, dict] = {}
+    for name in chosen:
+        family = BACKEND_FAMILY.get(name, name)
+        for rank, item in enumerate(ranked.get(name, []), 1):
+            if len(_clean(item.get("snippet", ""))) < MIN_SNIPPET_CHARS and len(
+                _clean(item.get("title", ""))
+            ) < MIN_SNIPPET_CHARS:
+                continue
+            url = (item.get("url") or "").strip()
+            key = _normalise_url(url) if url else _clean(item.get("title", "")).lower()
+            if not key:
+                continue
+            entry = entries.get(key)
+            if entry is None:
+                entry = {
+                    "title": item.get("title", ""),
+                    "url": url,
+                    "snippet": item.get("snippet", ""),
+                    "host": _host(url),
+                    "sources": [],
+                    "family_rank": {},
+                    "score": 0.0,
+                    "relevance": 0.0,
+                    "best_rank": rank,
+                }
+                entries[key] = entry
+            if name not in entry["sources"]:
+                entry["sources"].append(name)
+            previous = entry["family_rank"].get(family)
+            if previous is None or rank < previous:
+                entry["family_rank"][family] = rank
+            if len(item.get("snippet", "")) > len(entry["snippet"]):
+                entry["snippet"] = item["snippet"]
+            entry["best_rank"] = min(entry["best_rank"], rank)
+
+    for entry in entries.values():
+        entry["score"] = round(
+            sum(
+                FAMILY_WEIGHTS.get(family, FAMILY_WEIGHTS_FALLBACK) / (RRF_K + rank)
+                for family, rank in entry["family_rank"].items()
+            ),
+            5,
+        )
+        entry["relevance"] = round(_relevance(terms, entry), 3)
+        entry["homepage"] = _is_homepage(entry)
+
+    picked: list[dict] = []
+    seen: set[str] = set()
+    host_count: dict[str, int] = {}
+    # 权重高的后端先出结果（Tavily 已做正文抽取），再按轮次交错保证多样性
+    ordered_backends = sorted(
+        chosen,
+        key=lambda name: -FAMILY_WEIGHTS.get(
+            BACKEND_FAMILY.get(name, name), FAMILY_WEIGHTS_FALLBACK
+        ),
+    )
+
+    for strict in (True, False):
+        if len(picked) >= limit:
+            break
+        cursors = {name: 0 for name in ordered_backends}
+        while len(picked) < limit:
+            advanced = False
+            for name in ordered_backends:
+                items = ranked.get(name, [])
+                while cursors[name] < len(items):
+                    item = items[cursors[name]]
+                    cursors[name] += 1
+                    key = (
+                        _normalise_url(item.get("url", ""))
+                        if item.get("url")
+                        else _clean(item.get("title", "")).lower()
+                    )
+                    if not key or key in seen or key not in entries:
+                        continue
+                    entry = entries[key]
+                    if strict and (entry["relevance"] < 0.1 or entry["homepage"]):
+                        continue
+                    host = entry.get("host") or ""
+                    if host and host_count.get(host, 0) >= MAX_PER_HOST:
+                        continue
+                    seen.add(key)
+                    if host:
+                        host_count[host] = host_count.get(host, 0) + 1
+                    entry.pop("family_rank", None)
+                    picked.append(entry)
+                    advanced = True
+                    break
+                if len(picked) >= limit:
+                    break
+            if not advanced or len(picked) >= limit:
+                break
+    return picked
+
+
+def describe_backends(report: dict) -> str:
+    """一行展示每个后端的状态，例如：bing OK 8条/820ms · tavily FAIL 超时。"""
+    parts = []
+    for name, info in report.get("backends", {}).items():
+        if info.get("ok"):
+            parts.append(f"{name} OK {info['count']}条/{info['ms']}ms")
+        else:
+            reason = (info.get("error") or "无结果").splitlines()[0][:40]
+            parts.append(f"{name} FAIL {reason}/{info['ms']}ms")
+    return " · ".join(parts) if parts else "无后端"
+
+
+def format_results(report: dict) -> str:
+    """纯文本结果，便于 CLI 或日志展示。"""
+    if not report.get("ok"):
+        detail = "；".join(report.get("errors") or ["没有结果"])
+        return f"搜索失败：{detail}"
+    lines = [f"搜索：{report['query']}（{report['elapsed_ms']} ms）"]
+    if report.get("queries") and len(report["queries"]) > 1:
+        lines.append(f"扩展查询：{' | '.join(report['queries'])}")
+    for index, item in enumerate(report["results"], 1):
+        sources = "/".join(item.get("sources", []))
+        lines.append(
+            f"{index}. {item['title']}  [{sources}]\n"
+            f"   {item['url']}\n"
+            f"   {item['snippet'][:180]}"
+        )
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    import sys
+
+    text = " ".join(sys.argv[1:]) or "Python 3.13 发布时间"
+    result = search(text)
+    print(describe_backends(result))
+    print(format_results(result))

@@ -1,0 +1,9 @@
+# 运行时依赖（Python 3.10+）
+requests>=2.31.0
+lxml>=5.0.0
+textual>=0.60.0
+rich>=13.0.0
+
+# 可选：真浏览器引擎（browser 插件 engine=playwright 时才需要）
+# 安装两步：pip install playwright && playwright install chromium
+# playwright>=1.44.0

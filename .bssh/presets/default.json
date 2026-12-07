@@ -1,0 +1,9 @@
+{
+  "name": "default",
+  "tool_module": "web_search",
+  "config": {
+    "backends": ["bing", "bing-global", "tavily"],
+    "limit": 5,
+    "max_chars": 3000
+  }
+}

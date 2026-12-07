@@ -1,0 +1,75 @@
+{
+  "preset": "default",
+  "llm": {
+    "adapter": "openai",
+    "base_url": "https://api.deepseek.com/v1",
+    "model": "deepseek-chat",
+    "vision_model": "",
+    "api_key_env": "DEEPSEEK_API_KEY",
+    "temperature": 0.3,
+    "max_tokens": 1200,
+    "timeout": 60
+  },
+  "agent": {
+    "max_rounds": 6,
+    "max_tool_calls": 12,
+    "system_prompt": ""
+  },
+  "budget": {
+    "deadline_s": 90
+  },
+  "plugins": {
+    "dir": "plugins",
+    "enabled": [
+      "time_tool",
+      "web_search",
+      "web_fetch",
+      "multimodal",
+      "memory",
+      "browser",
+      "api_adapter"
+    ]
+  },
+  "tools": {
+    "time_tool": {
+      "timezone": "Asia/Shanghai"
+    },
+    "web_search": {
+      "backends": ["bing", "bing-global", "tavily"],
+      "limit": 5,
+      "timeout": 12,
+      "cache_ttl": 300
+    },
+    "web_fetch": {
+      "max_chars": 3000,
+      "timeout": 12,
+      "tries": 3
+    },
+    "multimodal": {
+      "max_images": 2,
+      "inline": true,
+      "max_bytes": 4000000
+    },
+    "memory": {
+      "path": "var/memory.jsonl",
+      "recall": 3
+    },
+    "browser": {
+      "engine": "auto",
+      "timeout": 20,
+      "headless": true
+    },
+    "api_adapter": {
+      "custom": []
+    }
+  },
+  "paths": {
+    "var": "var",
+    "traces": "var/traces"
+  },
+  "bench": {
+    "dataset_id": "",
+    "answer_field": "answer",
+    "max_chars": 1200
+  }
+}

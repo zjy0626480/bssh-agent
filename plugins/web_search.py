@@ -1,0 +1,78 @@
+"""web_search 插件：多后端并行检索 + RRF 融合。
+
+真正的抓取/解析逻辑在同目录的 search_impl.py（保持原来的实现不动），
+这里只做三件事：把配置注入、把结果转成 ToolResult、给模型一份可读清单。
+"""
+
+from __future__ import annotations
+
+import os
+
+from core.types import ToolResult, ToolSpec
+
+from . import search_impl
+
+NAME = "web_search"
+_SETTINGS: dict = {}
+
+
+def setup(settings: dict) -> None:
+    _SETTINGS.update(settings or {})
+    backends = _SETTINGS.get("backends")
+    if backends:
+        os.environ.setdefault("DSH_SEARCH_BACKENDS", ",".join(backends))
+    ttl = _SETTINGS.get("cache_ttl")
+    if ttl is not None:
+        os.environ.setdefault("DSH_SEARCH_CACHE_TTL", str(ttl))
+
+
+def _handle(args: dict, ctx) -> ToolResult:
+    query = (args.get("query") or ctx.query or "").strip()
+    if not query:
+        return ToolResult(ok=False, error="query 不能为空")
+
+    limit = int(args.get("limit") or _SETTINGS.get("limit") or 5)
+    backends = args.get("backends") or _SETTINGS.get("backends")
+    timeout = float(args.get("timeout") or _SETTINGS.get("timeout") or 12)
+
+    report = search_impl.search(query, limit=limit, backends=backends, timeout=timeout)
+    if not report.get("ok"):
+        return ToolResult(
+            ok=False,
+            error="；".join(report.get("errors") or ["没有结果"]),
+            data={"report": report},
+        )
+
+    lines = [f"共 {len(report['results'])} 条（{search_impl.describe_backends(report)}）"]
+    for index, item in enumerate(report["results"], 1):
+        lines.append(
+            f"{index}. {item['title']} [{'/'.join(item.get('sources', []))}]\n"
+            f"   {item['url']}\n   {' '.join((item.get('snippet') or '').split())[:200]}"
+        )
+    return ToolResult(ok=True, content="\n".join(lines)[:2400], data={"report": report})
+
+
+def tools() -> list[ToolSpec]:
+    return [
+        ToolSpec(
+            name="web_search",
+            description=(
+                "多搜索引擎并行检索并按 RRF 融合排序，返回标题、URL 和摘要。"
+                "信息不足、需要最新事实时调用。"
+            ),
+            parameters={
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "description": "检索关键词，尽量短"},
+                    "limit": {"type": "integer", "description": "返回条数，默认 5"},
+                    "backends": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "可选，指定后端：bing / bing-global / duckduckgo / tavily",
+                    },
+                },
+                "required": ["query"],
+            },
+            handler=_handle,
+        )
+    ]
