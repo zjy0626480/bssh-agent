@@ -36,7 +36,7 @@
 ## 快速开始
 
 ```bash
-git clone git@github.com:<你的账号>/bssh-agent.git
+git clone git@github.com:zjy0626480/bssh-agent.git
 cd bssh-agent
 python -m venv .venv && source .venv/bin/activate
 pip install -r requirements.txt
