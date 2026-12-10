@@ -74,20 +74,30 @@ class TracePrinter:
         self.answered_round = 0
 
     def __call__(self, event: dict) -> None:
-        if not self.enabled:
-            return
         stage = event.get("stage")
         status = event.get("status")
         # Event.to_dict() 会把 data 里的字段平铺到顶层，直接读 event 即可
         data = event
 
+        # 统计与显示开关无关：--no-trace 时只隐藏过程，最后的调用次数仍然准确
         if stage == "round" and status == "running":
-            number = data.get("round") or self.round + 1
-            self.round = number
+            self.round = data.get("round") or self.round + 1
             self.round_had_tool = False
-            if number > 1:
+        if stage == "tool":
+            name = data.get("name") or "tool"
+            if status == "running":
+                self.round_had_tool = True
+            else:
+                self.tool_calls += 1
+                self.calls[name] = self.calls.get(name, 0) + 1
+
+        if not self.enabled:
+            return
+
+        if stage == "round" and status == "running":
+            if self.round > 1:
                 console.print()
-            console.print(f"[bold cyan]── 第 {number} 轮 ──[/bold cyan]")
+            console.print(f"[bold cyan]── 第 {self.round} 轮 ──[/bold cyan]")
             return
 
         if stage == "tool":
@@ -99,8 +109,6 @@ class TracePrinter:
                     f"[dim]{_brief_args(name, data.get('arguments') or {})}[/dim]"
                 )
                 return
-            self.tool_calls += 1
-            self.calls[name] = self.calls.get(name, 0) + 1
             summary = data.get("summary") or ("失败" if status != "ok" else "完成")
             if status == "ok":
                 console.print(
