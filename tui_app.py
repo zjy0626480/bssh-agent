@@ -283,10 +283,10 @@ class ResearchTUI(App):
             if len(report.get("queries") or []) > 1:
                 log.write(f"   [dim]扩展查询：{' | '.join(report['queries'])}[/dim]")
             log.write("")
-            for index, item in enumerate(report["results"], 1):
+            for seq, item in enumerate(report["results"], 1):
                 sources = "/".join(item.get("sources", []))
                 log.write(
-                    f"  [bold]{index}.[/bold] {escape(item['title'])}  "
+                    f"  [bold]{seq}.[/bold] {escape(item['title'])}  "
                     f"[dim][{escape(sources)}][/dim]"
                 )
                 log.write(f"     [blue]{escape(item['url'])}[/blue]")
@@ -346,7 +346,11 @@ class ResearchTUI(App):
         )
 
         if answer.get("ok"):
-            self._set_step("answer", "ok", index.model_name())
+            try:  # 只影响状态栏的小字，不能因为显示模型名把整段答案弄丢
+                model = index.model_name()
+            except Exception:
+                model = "模型"
+            self._set_step("answer", "ok", model)
             log.write(Markdown(answer["text"]))
         else:
             self._set_step("answer", "fail", "本地摘要")
@@ -357,9 +361,9 @@ class ResearchTUI(App):
         sources = collect_sources(report, page)
         if sources:
             log.write("\n[bold]来源[/bold]")
-            for index, source in enumerate(sources, 1):
+            for seq, source in enumerate(sources, 1):
                 log.write(
-                    f"  [dim]{index}.[/dim] {escape(source.get('title') or '(无标题)')}"
+                    f"  [dim]{seq}.[/dim] {escape(source.get('title') or '(无标题)')}"
                 )
                 log.write(f"     [blue]{escape(source.get('url', ''))}[/blue]")
         return answer
