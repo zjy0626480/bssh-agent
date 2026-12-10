@@ -53,6 +53,29 @@ python -m textual run tui_app.py   # 或 ./run_tui.sh 打开 TUI
 python bench/entry.py "Python 3.13 是什么时候发布的？"
 ```
 
+`ask.py` 默认走 agent 多轮循环，终端会实时打印每一轮的工具调用：
+
+```
+── 第 1 轮 ──
+  → get_time timezone="Asia/Shanghai"
+  ← 2026-12-10 10:31:03 UTC+08:00 星期四 · 0 ms
+  → web_search query="湛江天气预报 周末"
+  ← 5 条 · 801 ms
+── 第 2 轮 ──
+  → web_fetch url="https://www.chuannei.cn/tianqi/zhanjiang2.html"
+  ← 2607 字 · 260 ms
+── 第 3 轮 ──
+  （本轮未调用工具，直接作答）
+
+...
+
+轨迹：3 轮 · 3 次工具调用（get_time ×1 / web_search ×1 / web_fetch ×1）
+trace 文件：var/traces/t1796869862158.json
+```
+
+`--pipeline` 切回固定四步链路，`--no-trace` 只看答案不看过程；
+每轮的工具名、参数、结果和耗时同时写入 `var/traces/*.json`，答辩时可直接打开核对。
+
 输出一行 JSON，含 `short_answer`（机器判分用的一句结论）、`answer`（完整回答）、`sources`、`trace`。
 
 ## 目录结构

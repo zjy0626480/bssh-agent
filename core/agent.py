@@ -55,6 +55,48 @@ def synth_answer(config: dict, query: str, evidence: list[str]) -> str:
     return (reply.text or "").strip() if reply.ok else ""
 
 
+def unique_sources(items: list[dict], limit: int = 8) -> list[dict]:
+    """按 URL 去重，保留前 limit 条，避免同一页面反复抓取后来源列表刷屏。"""
+    merged: list[dict] = []
+    seen: set[str] = set()
+    for item in items:
+        url = item.get("url") or ""
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        merged.append(item)
+        if len(merged) >= limit:
+            break
+    return merged
+
+
+def tool_summary(name: str, result) -> tuple[str, list[dict]]:
+    """给前端一行可读的结果摘要，同时收集可展示的来源（标题 + URL）。"""
+    data = getattr(result, "data", None) or {}
+    content = getattr(result, "content", "") or ""
+    if not getattr(result, "ok", False):
+        return "失败", []
+    if name == "web_search":
+        report = data.get("report") or {}
+        items = report.get("results") or []
+        found = [
+            {"title": str(item.get("title") or ""), "url": str(item.get("url") or "")}
+            for item in items
+            if item.get("url")
+        ]
+        return f"{len(items)} 条", found
+    if name in ("web_fetch", "browser_fetch"):
+        page = data.get("page") or {}
+        chars = page.get("chars") or len(content)
+        found = (
+            [{"title": str(page.get("title") or ""), "url": str(page.get("url") or "")}]
+            if page.get("url")
+            else []
+        )
+        return f"{chars} 字", found
+    return (" ".join(content.split())[:60] or "完成"), []
+
+
 class Agent:
     def __init__(self, config: dict, registry: Registry) -> None:
         self.config = config
@@ -105,6 +147,7 @@ class Agent:
         own_answer = ""
         evidence: list[str] = [f"[预检索答案]\n{seed}"] if seed else []
         seen_calls: dict[str, str] = {}
+        sources: list[dict] = []
         usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
         def absorb(usage: dict | None) -> None:
@@ -121,7 +164,7 @@ class Agent:
                 bus.emit("round", "skip", "时间预算用完，直接总结")
                 break
             remaining = max(5.0, deadline - time.monotonic()) if deadline else None
-            bus.emit("round", "running", f"第 {round_no} 轮思考")
+            bus.emit("round", "running", f"第 {round_no} 轮思考", round=round_no)
             reply = llm.chat(
                 self.config,
                 messages,
@@ -138,6 +181,7 @@ class Agent:
                     "trace": trace.to_dict(),
                     "events": bus.events,
                     "rounds": round_no,
+                    "sources": unique_sources(sources),
                 }
 
             model_used = reply.model
@@ -190,15 +234,26 @@ class Agent:
                         }
                     )
                     continue
-                bus.emit("tool", "running", f"{name} {json.dumps(args, ensure_ascii=False)[:120]}")
+                bus.emit(
+                    "tool",
+                    "running",
+                    f"{name} {json.dumps(args, ensure_ascii=False)[:120]}",
+                    name=name,
+                    arguments=args,
+                )
                 result = self.registry.call(name, args, context)
                 calls_made += 1
                 seen_calls[signature] = name
+                summary, found = tool_summary(name, result)
+                if result.ok:
+                    sources.extend(found)
                 bus.emit(
                     "tool",
                     "ok" if result.ok else "error",
                     (result.content or result.error)[:160],
                     name=name,
+                    arguments=args,
+                    summary=summary,
                     elapsed_ms=result.elapsed_ms,
                 )
                 content = result.content if result.ok else f"ERROR: {result.error}"
@@ -234,7 +289,8 @@ class Agent:
             "answer": final_text,
             "model": model_used,
             "usage": usage_total,
-            "rounds": max_rounds,
+            "rounds": round_no,
             "trace": trace.to_dict(),
             "events": bus.events,
+            "sources": unique_sources(sources),
         }

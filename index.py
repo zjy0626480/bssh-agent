@@ -228,7 +228,7 @@ def run_agent(
             "error": raw.get("error", ""),
         },
         "short_answer": extract_short_answer(text),
-        "sources": [],
+        "sources": raw.get("sources") or [],
         "images": images,
         "rounds": raw.get("rounds", 0),
         "events": raw.get("events") or [],
