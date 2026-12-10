@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any
 
 from . import llm
@@ -31,6 +32,29 @@ def system_prompt(config: dict) -> str:
     return custom.strip() or DEFAULT_SYSTEM
 
 
+# 汇总阶段的系统提示：只做抽取，不做推理发挥。
+# 多轮对话里模型容易被长上下文带跑，单独一次"读材料抄答案"更稳定。
+SYNTH_SYSTEM = """你是检索结果的汇总员。用户会给你题干和已抓到的材料。
+
+要求：
+1. 只从材料里抽取答案，逐项覆盖题干问到的每一个字段（数量、日期、编号、名称、学历……）。
+2. 材料里同一字段有多个值时，选与题干限定条件最吻合的那个；冲突无法判断时把两种都写出来。
+3. 数字、单位、符号大小写、英文全名照抄材料原文。
+4. 输出一句话结论，各问项用分号并列，控制在 120 字以内；不写过程、不写链接。
+5. 材料确实没有的字段，写「未提及 XXX」，不要凭常识补。"""
+
+
+def synth_answer(config: dict, query: str, evidence: list[str]) -> str:
+    """把收集到的材料压成最终一句答案（温度 0，尽量确定）。"""
+    material = "\n\n".join(evidence)[:6000] or "（没有抓到任何材料）"
+    messages = [
+        {"role": "system", "content": SYNTH_SYSTEM},
+        {"role": "user", "content": f"题干：{query}\n\n材料：\n{material}"},
+    ]
+    reply = llm.chat(config, messages, temperature=0.0, timeout=60.0)
+    return (reply.text or "").strip() if reply.ok else ""
+
+
 class Agent:
     def __init__(self, config: dict, registry: Registry) -> None:
         self.config = config
@@ -42,15 +66,23 @@ class Agent:
         images: list[str] | None = None,
         on_event=None,
         trace: Trace | None = None,
+        deadline_s: float | None = None,
+        seed: str = "",
     ) -> dict[str, Any]:
         bus = EventBus(on_event)
         trace = trace or Trace(query)
+        deadline = time.monotonic() + float(deadline_s) if deadline_s else None
         context = ToolContext(query=query, settings=self.config.get("tools", {}), trace=trace)
         context.images = list(images or [])
 
+        content = query
+        if seed:
+            content = (
+                f"{query}\n\n（预检索提示：以下为搜索服务生成的初步答案，可能有误，请用工具核对后再作答）\n{seed}"
+            )
         user_payload = self.registry.run_hook(
             "user_message",
-            {"query": query, "images": context.images, "content": query},
+            {"query": query, "images": context.images, "content": content},
         )
         messages: list[dict] = [
             {"role": "system", "content": system_prompt(self.config)},
@@ -59,15 +91,43 @@ class Agent:
         if user_payload.get("images"):
             context.images = user_payload["images"]
 
-        max_rounds = int((self.config.get("agent", {}) or {}).get("max_rounds", 6))
-        max_calls = int((self.config.get("agent", {}) or {}).get("max_tool_calls", 12))
+        agent_cfg = self.config.get("agent", {}) or {}
+        max_rounds = int(agent_cfg.get("max_rounds", 6))
+        max_calls = int(agent_cfg.get("max_tool_calls", 12))
+        allow = [name for name in (agent_cfg.get("tools") or []) if isinstance(name, str)]
+        schemas = [
+            item
+            for item in self.registry.schemas()
+            if not allow or (item.get("function") or {}).get("name") in allow
+        ]
         calls_made = 0
         model_used = ""
+        own_answer = ""
+        evidence: list[str] = [f"[预检索答案]\n{seed}"] if seed else []
+        seen_calls: dict[str, str] = {}
+        usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
+
+        def absorb(usage: dict | None) -> None:
+            for key in usage_total:
+                try:
+                    usage_total[key] += int((usage or {}).get(key) or 0)
+                except (TypeError, ValueError):
+                    pass
 
         for round_no in range(1, max_rounds + 1):
             trace.counters["rounds"] = round_no
+            if deadline and time.monotonic() > deadline:
+                trace.counters["deadline_hit"] = 1
+                bus.emit("round", "skip", "时间预算用完，直接总结")
+                break
+            remaining = max(5.0, deadline - time.monotonic()) if deadline else None
             bus.emit("round", "running", f"第 {round_no} 轮思考")
-            reply = llm.chat(self.config, messages, tools=self.registry.schemas())
+            reply = llm.chat(
+                self.config,
+                messages,
+                tools=schemas,
+                timeout=min(remaining, 90.0) if remaining else None,
+            )
             if not reply.ok:
                 bus.emit("answer", "error", reply.error or "模型不可用")
                 return {
@@ -82,19 +142,12 @@ class Agent:
 
             model_used = reply.model
             trace.usage(reply.usage)
+            absorb(reply.usage)
 
             if not reply.tool_calls:
+                own_answer = (reply.text or "").strip()
                 bus.emit("answer", "ok", f"{reply.model} · {reply.elapsed_ms}ms")
-                return {
-                    "ok": True,
-                    "query": query,
-                    "answer": reply.text,
-                    "model": reply.model,
-                    "usage": reply.usage,
-                    "rounds": round_no,
-                    "trace": trace.to_dict(),
-                    "events": bus.events,
-                }
+                break
 
             messages.append(
                 {
@@ -105,10 +158,19 @@ class Agent:
             )
 
             for call in reply.tool_calls:
-                if calls_made >= max_calls:
-                    break
                 function = call.get("function") or {}
                 name = function.get("name", "")
+                if calls_made >= max_calls:
+                    # 必须给每个 tool_call 回一条消息，否则下一次请求的结构不合法
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.get("id", ""),
+                            "name": name,
+                            "content": "SKIPPED：检索次数已达上限，请基于已有信息作答。",
+                        }
+                    )
+                    continue
                 raw_args = function.get("arguments") or "{}"
                 try:
                     args = json.loads(raw_args) if isinstance(raw_args, str) else raw_args
@@ -117,9 +179,21 @@ class Agent:
                 if not isinstance(args, dict):
                     args = {}
 
+                signature = name + json.dumps(args, ensure_ascii=False, sort_keys=True)
+                if signature in seen_calls:
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.get("id", ""),
+                            "name": name,
+                            "content": "重复调用：结果同上一次，请换关键词或换页面，或直接作答。",
+                        }
+                    )
+                    continue
                 bus.emit("tool", "running", f"{name} {json.dumps(args, ensure_ascii=False)[:120]}")
                 result = self.registry.call(name, args, context)
                 calls_made += 1
+                seen_calls[signature] = name
                 bus.emit(
                     "tool",
                     "ok" if result.ok else "error",
@@ -127,27 +201,39 @@ class Agent:
                     name=name,
                     elapsed_ms=result.elapsed_ms,
                 )
+                content = result.content if result.ok else f"ERROR: {result.error}"
+                if result.ok and name in ("web_search", "web_fetch", "browser_fetch"):
+                    label = json.dumps(args, ensure_ascii=False)[:120]
+                    evidence.append(f"[{name} {label}]\n{content}")
                 messages.append(
                     {
                         "role": "tool",
                         "tool_call_id": call.get("id", ""),
                         "name": name,
-                        "content": result.content if result.ok else f"ERROR: {result.error}",
+                        "content": content,
                     }
                 )
 
-        # 轮次耗尽：把当前掌握的信息交给模型做最后一次总结
-        messages.append(
-            {"role": "user", "content": "工具调用轮次已用完，请基于现有信息直接给出最终答案。"}
-        )
-        final = llm.chat(self.config, messages)
-        trace.usage(final.usage)
-        bus.emit("answer", "ok" if final.ok else "error", final.error or "达到最大轮次")
+            if calls_made >= max_calls:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "检索次数已用完，请立刻只输出最终答案：一句话，包含题目问到的每一项。",
+                    }
+                )
+
+        # 统一汇总：只喂证据、温度 0，避免多轮上下文把结论带偏
+        final_text = synth_answer(self.config, query, evidence) if evidence else ""
+        if not final_text:
+            final_text = own_answer
+        ok = bool(final_text)
+        bus.emit("answer", "ok" if ok else "error", "证据汇总完成" if ok else "没有可用材料")
         return {
-            "ok": final.ok,
+            "ok": ok,
             "query": query,
-            "answer": final.text,
-            "model": model_used or final.model,
+            "answer": final_text,
+            "model": model_used,
+            "usage": usage_total,
             "rounds": max_rounds,
             "trace": trace.to_dict(),
             "events": bus.events,

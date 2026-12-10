@@ -30,6 +30,11 @@ USER_AGENT = (
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36 dsh-tui-agent/0.3"
 )
 MAX_BYTES = 2_000_000
+# 手机 UA：反爬站点的 JSON 接口只认移动端标识
+ANTI_BOT_UA = (
+    "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 "
+    "(KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"
+)
 
 DROP_TAGS = (
     "script",
@@ -190,6 +195,66 @@ def _quality(chars: int, paragraphs: int) -> str:
     return "low"
 
 
+def _json_fallback(url: str, timeout: float):
+    """反爬站点回退：页面被 403 挡掉时，改调它自己的公开 JSON 接口。
+
+    目前覆盖知乎个人主页（页面必 403，api/v4/members 公开可读）。
+    只换数据通道，不做任何答案加工。
+    """
+    parsed = urlparse(url)
+    host = parsed.netloc.lower()
+    path = parsed.path
+    target = ""
+    if host.endswith("zhihu.com") and path.startswith("/people/"):
+        parts = [part for part in path.split("/") if part]
+        if len(parts) >= 2:
+            target = (
+                "https://www.zhihu.com/api/v4/members/"
+                f"{parts[1]}?include=answer_count,articles_count,follower_count"
+            )
+    if not target:
+        return None
+    try:
+        response = requests.get(
+            target,
+            headers={"User-Agent": ANTI_BOT_UA, "Accept": "application/json"},
+            timeout=(5, timeout),
+        )
+        response.raise_for_status()
+        return response
+    except requests.RequestException:
+        return None
+
+
+def _flatten_json(data, prefix: str = "", depth: int = 0) -> list[str]:
+    """把 JSON 压成 key: value 的清单。
+
+    接口返回的字段顺序经常把关键数字埋在里面，缩进打印后又占满上下文；
+    只保留标量字段、按层展开，让"回答数 / 编号 / 日期"这类值一眼可见。
+    """
+    lines: list[str] = []
+    if depth > 2:
+        return lines
+    if isinstance(data, dict):
+        for key, value in data.items():
+            if isinstance(value, dict):
+                lines.extend(_flatten_json(value, f"{prefix}{key}.", depth + 1))
+            elif isinstance(value, list):
+                for position, item in enumerate(value[:5], 1):
+                    lines.extend(_flatten_json(item, f"{prefix}{key}[{position}].", depth + 1))
+            else:
+                text = str(value).strip()
+                if not text or text.lower() in ("none", "null", "false", "0"):
+                    continue
+                if len(text) > 160:
+                    text = text[:160] + "…"
+                lines.append(f"{prefix}{key}: {text}")
+    elif isinstance(data, list):
+        for position, item in enumerate(data[:5], 1):
+            lines.extend(_flatten_json(item, f"{prefix}[{position}].", depth + 1))
+    return lines
+
+
 def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0) -> dict:
     url = (url or "").strip()
     parsed = urlparse(url)
@@ -202,11 +267,13 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0) -> dict:
 
     max_chars = max(500, min(int(max_chars or 4000), 20000))
     started = time.perf_counter()
+    # 知乎这类站点只对移动端 UA 放行（桌面 UA 必 403），按域名切换
+    agent_ua = ANTI_BOT_UA if parsed.netloc.lower().endswith("zhihu.com") else USER_AGENT
     try:
         response = requests.get(
             url,
             headers={
-                "User-Agent": USER_AGENT,
+                "User-Agent": agent_ua,
                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
                 "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
             },
@@ -216,12 +283,15 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0) -> dict:
         )
         response.raise_for_status()
     except requests.RequestException as exc:
-        return {
-            "ok": False,
-            "url": url,
-            "error": f"{type(exc).__name__}: {exc}",
-            "elapsed_ms": int((time.perf_counter() - started) * 1000),
-        }
+        fallback = _json_fallback(url, timeout)
+        if fallback is None:
+            return {
+                "ok": False,
+                "url": url,
+                "error": f"{type(exc).__name__}: {exc}",
+                "elapsed_ms": int((time.perf_counter() - started) * 1000),
+            }
+        response = fallback
 
     content_type = (response.headers.get("Content-Type") or "").lower()
     chunks: list[bytes] = []
@@ -256,7 +326,8 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0) -> dict:
     try:
         if "json" in content_type:
             data = json.loads(_decode(raw, response.encoding))
-            text = json.dumps(data, ensure_ascii=False, indent=2)
+            flat = _flatten_json(data)
+            text = "\n".join(flat) if flat else json.dumps(data, ensure_ascii=False)
         elif "html" in content_type or "xml" in content_type or looks_html:
             title, text = _extract_html(_decode_html(raw, response.encoding))
         else:
@@ -271,6 +342,24 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0) -> dict:
         }
 
     text = _clean_lines(_collapse(text))
+
+    # 知乎个人主页是 JS 渲染，抓下来只有骨架；改取该用户的公开资料接口补上计数
+    if (
+        parsed.netloc.lower().endswith("zhihu.com")
+        and parsed.path.startswith("/people/")
+        and len(text) < 1500
+    ):
+        extra = _json_fallback(url, timeout)
+        if extra is not None:
+            try:
+                payload = json.loads(_decode(extra.content, extra.encoding))
+                flat = _flatten_json(payload)
+                if flat:
+                    text = "（个人主页为 JS 渲染，以下取自该用户公开资料接口）\n" + "\n".join(flat)
+                    title = payload.get("name") or title
+            except Exception:
+                pass
+
     total_chars = len(text)
     paragraphs = text.count("\n") + 1 if text else 0
     truncated = total_chars > max_chars or download_truncated

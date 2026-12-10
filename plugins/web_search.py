@@ -47,9 +47,9 @@ def _handle(args: dict, ctx) -> ToolResult:
     for index, item in enumerate(report["results"], 1):
         lines.append(
             f"{index}. {item['title']} [{'/'.join(item.get('sources', []))}]\n"
-            f"   {item['url']}\n   {' '.join((item.get('snippet') or '').split())[:200]}"
+            f"   {item['url']}\n   {' '.join((item.get('snippet') or '').split())[:130]}"
         )
-    return ToolResult(ok=True, content="\n".join(lines)[:2400], data={"report": report})
+    return ToolResult(ok=True, content="\n".join(lines)[:1400], data={"report": report})
 
 
 def tools() -> list[ToolSpec]:

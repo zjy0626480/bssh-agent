@@ -17,7 +17,15 @@ var/
 # 旧版备份
 legacy/
 
+# 评测 Runner（官方二进制，不进仓库）
+harness-bench
+
 # 编辑器 / 系统
 .DS_Store
 .idea/
 .vscode/
+
+# 评测产物与打包中间物（体积大，且是机器相关）
+dsh.exe
+harness-bench.exe
+build_tmp/

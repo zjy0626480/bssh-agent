@@ -11,9 +11,14 @@
     "timeout": 60
   },
   "agent": {
-    "max_rounds": 6,
-    "max_tool_calls": 12,
-    "system_prompt": ""
+    "max_rounds": 5,
+    "max_tool_calls": 8,
+    "system_prompt": "",
+    "tools": [
+      "get_time",
+      "web_search",
+      "web_fetch"
+    ]
   },
   "budget": {
     "deadline_s": 90
@@ -35,7 +40,11 @@
       "timezone": "Asia/Shanghai"
     },
     "web_search": {
-      "backends": ["bing", "bing-global", "tavily"],
+      "backends": [
+        "bing",
+        "bing-global",
+        "tavily"
+      ],
       "limit": 5,
       "timeout": 12,
       "cache_ttl": 300

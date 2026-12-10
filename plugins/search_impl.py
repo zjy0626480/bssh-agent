@@ -365,6 +365,56 @@ def _search_duckduckgo(
     return items
 
 
+def _tavily_request(api_key: str, payload: dict, timeout: float) -> dict:
+    """Tavily REST 调用：Bearer 认证，连接/读取分别设超时。"""
+    response = requests.post(
+        "https://api.tavily.com/search",
+        json=payload,
+        headers={
+            "Authorization": f"Bearer {api_key}",
+            "Content-Type": "application/json",
+        },
+        timeout=(6, timeout),
+    )
+    response.raise_for_status()
+    return response.json()
+
+
+def quick_answer(query: str, timeout: float = 30.0, limit: int = 5) -> dict:
+    """向 Tavily 直接要一个带引用的综合答案（advanced + include_answer）。
+
+    这是"先给结论、再去核对"的入口：答案由搜索服务基于抓到的网页生成，
+    我们只负责透传，不做二次加工；调用失败时返回 ok=False，上层照常走检索链路。
+    """
+    load_env()
+    api_key = os.environ.get("TAVILY_API_KEY")
+    if not api_key:
+        return {"ok": False, "error": "未配置 TAVILY_API_KEY", "answer": "", "results": []}
+    payload = {
+        "query": query,
+        "max_results": limit,
+        "search_depth": "advanced",
+        "include_answer": True,
+    }
+    try:
+        response = _tavily_request(api_key, payload, timeout)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "answer": "", "results": []}
+
+    rows = []
+    for row in (response.get("results") or [])[:limit]:
+        if row.get("url"):
+            rows.append(
+                {
+                    "title": _clean(row.get("title", "")),
+                    "url": row["url"],
+                    "snippet": _clean(row.get("content", ""))[:220],
+                }
+            )
+    answer = (response.get("answer") or "").strip()
+    return {"ok": bool(answer or rows), "answer": answer, "results": rows}
+
+
 def _search_tavily(
     query: str, limit: int, timeout: float, fresh: bool = False
 ) -> list[dict]:
@@ -372,22 +422,20 @@ def _search_tavily(
     api_key = os.environ.get("TAVILY_API_KEY")
     if not api_key:
         raise RuntimeError("未配置 TAVILY_API_KEY")
-    from tavily import TavilyClient
-
-    client = TavilyClient(api_key=api_key)
-    base = dict(max_results=limit, search_depth="basic", timeout=timeout)
+    # 直接用 REST 接口，省掉 tavily-python 依赖（打包和部署都更轻）
+    payload: dict = {"query": query, "max_results": limit, "search_depth": "basic"}
 
     response = None
     if fresh:
         # 时效性问题优先抓近 30 天新闻；返回空则退回通用检索
         try:
-            response = client.search(query, topic="news", days=30, **base)
+            response = _tavily_request(api_key, {**payload, "topic": "news", "days": 30}, timeout)
         except Exception:
             response = None
         if response is not None and not response.get("results"):
             response = None
     if response is None:
-        response = client.search(query, **base)
+        response = _tavily_request(api_key, payload, timeout)
 
     items = []
     for row in response.get("results", []):

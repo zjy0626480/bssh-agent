@@ -11,6 +11,8 @@ from . import fetch_impl
 
 NAME = "web_fetch"
 _SETTINGS: dict = {}
+# 单次抓取回填给模型的正文上限（字符）；原生正文仍完整保存在 data.page.text
+CONTENT_LIMIT = 2000
 
 
 def setup(settings: dict) -> None:
@@ -44,7 +46,9 @@ def _handle(args: dict, ctx) -> ToolResult:
             data={"page": page},
         )
     header = f"{page.get('title') or '(无标题)'} · {page.get('chars')} 字 · {page.get('quality')}"
-    return ToolResult(ok=True, content=f"{header}\n{page.get('url')}\n\n{page.get('text', '')}", data={"page": page})
+    # 回填给模型的正文留够事实即可：整页塞进上下文会让多轮对话的 token 成倍膨胀
+    body = (page.get("text") or "")[:CONTENT_LIMIT]
+    return ToolResult(ok=True, content=f"{header}\n{page.get('url')}\n\n{body}", data={"page": page})
 
 
 def tools() -> list[ToolSpec]:
