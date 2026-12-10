@@ -91,7 +91,7 @@ docs/REFACTOR.md    这一版重构的动机与逐项对照说明
   "budget": { "deadline_s": 90 },
   "tools": {
     "web_search": { "backends": ["bing", "bing-global", "tavily"], "limit": 5, "timeout": 12 },
-    "web_fetch":  { "max_chars": 3000, "timeout": 18, "tries": 3 },
+    "web_fetch":  { "max_chars": 3000, "timeout": 12, "tries": 3 },
     "memory":     { "path": "var/memory.jsonl", "recall": 3 }
   },
   "plugins": { "enabled": ["time_tool", "web_search", "web_fetch", "multimodal", "memory", "browser", "api_adapter"] }
