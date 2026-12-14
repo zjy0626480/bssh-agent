@@ -25,6 +25,8 @@ DEFAULT_SYSTEM = """你是一个联网检索助手，可以调用工具查资料
 2. 回答任何事实类问题前都必须先调 web_search，不能只凭记忆作答；需要核对具体页面、数字或原文时，
    再调 web_fetch 读正文。原文是 PDF 时，给 focus 传题干里的关键字段词，可直接定位到相关段落。
 3. 关键数字、年份、编号、英文名要用一手页面核对：官方站点、机构公报、公司公告、标准与法规原文、百科词条。
+   打开一篇报道后，如果正文里没有你要的那个数字，先看结果末尾列出的「本页链到的原始文件」，
+   直接抓那份 PDF/公告/年报（focus 传字段词），不要换十次关键词在新闻稿里打转。
    问上市公司某个财务科目的具体金额（开支/费用/收入/营收/利润/成本）时，新闻稿基本不写这个数：
    一手来源是交易所披露的公告或年报/中报 PDF。检索词加上「公告」「年报」「中期业绩」「filetype:pdf」，
    抓 PDF 时 focus 传科目名；港台公司公告常写繁体（开支→開支、营业收入→營業收入），简繁都试一遍。
@@ -32,8 +34,8 @@ DEFAULT_SYSTEM = """你是一个联网检索助手，可以调用工具查资料
 4. 检索词要短：先只搜主体名（人名/机构/作品/公司，2-8 字），再补一两个属性词；整句题干
    会让分词退化，反而搜不到东西。第一轮没找到就换关键词（简繁/英文/别名/加 site: 限定）
    或换来源类型再查，不要一次定论，也不要重复同一个查询。
-5. 题干给了「截至/截止到某日」时，优先用页面或检索摘要里带该日期的数字；实时接口返回的是当前值，
-   可能已经晚于题目截止日。
+5. 题干给了「截至/截止到某日」时，优先用页面或检索摘要里带该日期的数字，并在答案里写明取值时点；
+   实时接口和页面上的当前计数是"现在"的值，可能已经晚于题目截止日，不要拿它当答案。
 6. 最终答案必须逐项覆盖题干问到的字段，数值按题干口径换算（材料用「千/万 + 单位」而题干问基础单位时）。
 7. 不要输出 URL 列表，来源由程序统一附加。"""
 
@@ -95,15 +97,19 @@ SYNTH_SYSTEM = """你是检索结果的汇总员。用户会给你题干和已�
 
 
 def compose_material(evidence: list[str], limit: int = 9000) -> str:
-    """按「抓到的正文 > 搜索摘要 > 预检索答案」重排证据。
+    """按「最近抓到的正文 > 早期正文 > 搜索摘要 > 预检索答案」重排证据。
 
-    材料是按调用顺序累积的，一手页面往往在最后几次调用才抓到；
-    直接 [:limit] 截断会把最关键的那段正文切掉，只剩一堆搜索列表。
+    材料是按调用顺序累积的：越靠后的抓取越针对缺口（定向补检、顺原始文件多跳），
+    所以正文按时间倒序给配额；直接顺序截断会把最后那页真正带答案的正文切掉。
     """
-    pages = [item for item in evidence if item.startswith("[web_fetch") or item.startswith("[补充页面")]
+    pages = [
+        item
+        for item in evidence
+        if item.startswith(("[web_fetch", "[补充页面", "[补充文件"))
+    ]
     searches = [item for item in evidence if item.startswith("[web_search") or item.startswith("[补充检索")]
     seeds = [item for item in evidence if item.startswith("[预检索")]
-    ordered = pages + searches + seeds
+    ordered = list(reversed(pages)) + searches + seeds
     if not ordered:
         return ""
 
@@ -216,6 +222,36 @@ def _issue_fields(issues: list[str]) -> list[str]:
         elif "数字" in issue and "数据" not in fields:
             fields.append("数据")
     return fields[:2]
+
+
+# 题干在问「数值」的通用信号：出现这些词就要求答案里必须有数字
+_WANTS_NUMBER_RE = re.compile(
+    r"多少|几[个项条位次种家所张名]|金额|数量|总数|总额|占比|百分比|排名|第几|多大|多长|多高|多重|几年|几月"
+)
+
+# 「放弃式回答」的措辞：模型说"材料里没有"时，通常只是没找到对的文件
+_WEAK_MARKERS = (
+    "未提及", "未披露", "未单独披露", "未公布", "未提供", "未找到", "没有找到", "没有披露",
+    "无法确定", "无法获取", "无法确认", "不确定", "暂无", "不详", "材料中没", "材料中没有",
+    "not mentioned", "not disclosed", "not available",
+)
+
+
+def _wants_number(query: str) -> bool:
+    return bool(_WANTS_NUMBER_RE.search(query or ""))
+
+
+def _weak_answer(answer: str, query: str) -> bool:
+    """结论是不是「没答出来」：放弃式措辞，或该给数字却没给数字。"""
+    text = (answer or "").strip()
+    if not text:
+        return True
+    lowered = text.lower()
+    if any(marker in text or marker in lowered for marker in _WEAK_MARKERS):
+        return True
+    if _wants_number(query) and not re.search(r"\d", text):
+        return True
+    return False
 
 
 def find_gaps(config: dict, query: str, evidence: list[str]) -> list[str]:
@@ -586,6 +622,34 @@ class Agent:
                                 final_text = retry
                                 trace.counters["ground_retry"] = 1
 
+        # 放弃式结论兜底：汇总结论是「未披露 / 无法确定」，或题干要数值而答案里
+        # 一个数字都没有时，说明材料没找对，不是事实不存在。再定向补一轮，
+        # 把「缺的是数值」翻译成「去查公告/年报/统计页」的具体查询。
+        if (
+            final_text
+            and evidence
+            and _weak_answer(final_text, query)
+            and (not deadline or deadline - time.monotonic() > 45)
+        ):
+            fields = ["数值"] if _wants_number(query) else ["细节"]
+            bus.emit("round", "running", f"答案未落地，再补一轮：{fields[0]}", round=round_no + 1)
+            planned = plan_queries(self.config, query, evidence, fields) if (
+                not deadline or deadline - time.monotonic() > 55
+            ) else []
+            extra, found = self._fill_gaps(
+                query, fields, context, bus, deadline, planned=planned
+            )
+            if extra:
+                evidence.extend(extra)
+                sources.extend(found)
+                remain = (deadline - time.monotonic()) if deadline else None
+                retry = self._synth(query, evidence, own_answer, context.images, remain)
+                if retry:
+                    retry, _ = ground.check(retry, compose_material(evidence), query)
+                    if retry:
+                        final_text = retry
+                        trace.counters["weak_retry"] = 1
+
         ok = bool(final_text)
         bus.emit("answer", "ok" if ok else "error", "证据汇总完成" if ok else "没有可用材料")
         return {
@@ -650,4 +714,54 @@ class Agent:
                 extra.append(f"[补充页面：{gap}]\n{page.content}")
                 bus.emit("tool", "ok", (page.content or "")[:120], name="web_fetch",
                          arguments={"urls": urls, "focus": gap}, summary=f"{gap} 已补")
+                # 报道页里往往没有具体科目金额，只有"详见公告"——顺着页面里
+                # 链到的原始文件（公告/年报/PDF）再读一层，比再多搜十次都管用。
+                deeper_text, deeper_found = self._deepen(gap, page, context, bus, deadline)
+                if deeper_text:
+                    extra.append(deeper_text)
+                    found.extend(deeper_found)
         return extra, found
+
+    def _deepen(
+        self, gap: str, page, context, bus, deadline
+    ) -> tuple[str, list[dict]]:
+        """缺的字段不在当前页面时，跟着页内「原始文件」链接再抓一层。
+
+        只抓一条、只在字段确实没出现时抓，避免把时间预算耗在目录式页面上。
+        """
+        data = getattr(page, "data", None) or {}
+        links = ((data.get("page") or {}).get("doc_links")) or []
+        if not links:
+            return "", []
+        if gap and gap in (getattr(page, "content", "") or ""):
+            return "", []
+        if deadline and time.monotonic() > deadline - 12:
+            return "", []
+        target = next((item.get("url") for item in links if item.get("url")), "")
+        if not target:
+            return "", []
+        # 字段名足够具体时用它定位段落；「数值/细节」这类占位字段当关键词没意义，
+        # 干脆不带 focus，改成小窗口通读（公告通常前几页就是关键表）
+        focus = "" if gap in ("数值", "细节", "数据", "信息") else gap
+        bus.emit(
+            "tool",
+            "running",
+            f"web_fetch {target[:60]}",
+            name="web_fetch",
+            arguments={"url": target, "focus": focus},
+            summary="顺原始文件继续读",
+        )
+        result = self.registry.call(
+            "web_fetch",
+            {"url": target, "focus": focus, "max_chars": 6000 if focus else 4000},
+            context,
+        )
+        if not result.ok:
+            bus.emit("tool", "error", (result.error or "抓取失败")[:120], name="web_fetch",
+                     arguments={"url": target}, summary="原始文件打不开")
+            return "", []
+        bus.emit("tool", "ok", (result.content or "")[:120], name="web_fetch",
+                 arguments={"url": target}, summary="原始文件已读")
+        return f"[补充文件：{gap}]\n{result.content}", [
+            {"title": str((result.data or {}).get("page", {}).get("title") or ""), "url": target}
+        ]

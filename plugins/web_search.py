@@ -53,6 +53,9 @@ def _handle(args: dict, ctx) -> ToolResult:
         )
 
     lines = [f"共 {len(report['results'])} 条（{search_impl.describe_backends(report)}）"]
+    if report.get("retried"):
+        # 检索层自己把长问句换成了短查询：告诉模型一声，避免它以为原查询也命中了
+        lines.append(f"（原查询没有可用结果，已自动改用「{report['retried']}」重搜）")
     if report.get("offtopic"):
         # 引擎把长查询拆字时，返回的是一堆同字词条。与其让模型硬读，不如让它换短词重搜。
         lines.append(

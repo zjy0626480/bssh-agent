@@ -60,6 +60,15 @@ def _handle(args: dict, ctx) -> ToolResult:
     header = f"{page.get('title') or '(无标题)'} · {page.get('chars')} 字 · {page.get('quality')}"
     # 回填给模型的正文留够事实即可：整页塞进上下文会让多轮对话的 token 成倍膨胀
     body = (page.get("text") or "")[:CONTENT_LIMIT]
+    # 页面里链到的公告/年报/白皮书 PDF 往往才是原始数据所在：把链接交回去，
+    # 模型可以再抓一次直接读那份文件，不用指望搜索引擎能直接索引到它。
+    links = page.get("doc_links") or []
+    if links:
+        rows = "\n".join(
+            f"{index}. {item.get('text') or ''} → {item.get('url')}"
+            for index, item in enumerate(links[:4], 1)
+        )
+        body = f"{body}\n\n本页链到的原始文件（要具体数字/条款就直接 web_fetch 这些地址）：\n{rows}"
     return ToolResult(ok=True, content=f"{header}\n{page.get('url')}\n\n{body}", data={"page": page})
 
 
@@ -70,6 +79,7 @@ def tools() -> list[ToolSpec]:
             description=(
                 "抓取网页正文并按文本密度提取可读内容，支持 HTML / JSON / PDF。"
                 "给多个 URL 时会并行试抓、自动回退；403 等反爬会自动换移动端 UA 与文本代理。"
+                "结果末尾会列出该页链到的公告/年报/PDF，需要原始数字时继续抓这些地址。"
             ),
             parameters={
                 "type": "object",

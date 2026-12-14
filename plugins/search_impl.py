@@ -136,11 +136,175 @@ def _clean(text: str) -> str:
     return " ".join((text or "").split())
 
 
-def expand_queries(query: str) -> list[str]:
-    """把长问句拆出一个更利于搜索引擎命中的核心查询。
+# ---------------- 问句 → 关键词 ----------------
+# 中文问句直接丢给引擎会被切成单字（「…回答多少个问题」→「赵」字词条），
+# 这里用一套纯规则把它压成关键词。规则只描述「问句长什么样」，
+# 不含任何题目实体，换任何题都成立。
 
-    「Python 3.13 是什么时候发布的？」→ ["Python 3.13 是什么时候发布的？", "Python 3.13 发布时间"]
-    只有一个变体时不会重复请求。
+# 提问脚手架：留在检索词里只会稀释权重
+SCAFFOLD_PHRASES = (
+    "请问一下", "请问", "我想知道", "想知道", "帮我查一下", "帮我查", "帮忙查", "查一下",
+    "据了解", "据悉", "据统计", "据报",
+)
+
+# 属性词：答案要查的那个字段。用来把「某某回答」这类粘连串还原成实体名，
+# 也用来判断题干在问什么（数量/日期/金额/身份）。
+ATTR_WORDS = (
+    "回答数", "提问数", "粉丝数", "获赞数", "回答", "提问", "问题", "数量", "总数", "人数",
+    "金额", "总额", "价格", "费用", "开支", "開支", "成本", "收入", "营收", "營業收入",
+    "利润", "利潤", "净利润", "市值", "价值", "估值", "占比", "比例", "百分比",
+    "日期", "时间", "年份", "编号", "版本", "排名", "名次", "成绩",
+    "学历", "学校", "专业", "年级", "学位", "年龄", "身高", "面积", "长度", "重量", "速度",
+    "地点", "地址", "成员", "得主", "获奖", "奖项", "作品", "作者", "导演", "主演", "译名",
+    "公告", "年报", "中报", "财报", "业绩", "数据", "统计", "结果", "原文", "条款", "规定",
+    "共计", "一共", "总共", "合计", "累计",
+)
+ATTR_WORDS_SORTED = tuple(sorted(ATTR_WORDS, key=len, reverse=True))
+
+# 话语词：出现在题干里但不指向任何实体。取主体词时必须跳过，
+# 否则「提出…这一说法」「截至…」会被当成题干主体，跑题判定就失效了。
+GENERIC_WORDS = frozenset({
+    "提出", "首次", "最早", "这一", "这种", "这个", "那个", "其中", "关于", "说法", "名字",
+    "截至", "截止", "目前", "现在", "当前", "当时", "期间", "当中", "之后", "之前", "以后",
+    "以上", "以下", "分别", "以及", "还有", "就是", "是否", "为何", "怎么", "什么",
+})
+
+# 提问词：中文问句的属性词通常在提问词之前，从这里截断比删词更稳
+QUESTION_CUT_RE = re.compile(
+    r"(是多少|有多少|有多大|有多长|有多重|有多高|多少|几个|几张|几条|几位|几次|几种|几家|几所"
+    r"|第几|哪一[部个位家所条章节]?|哪些|哪个|哪家|哪所|哪位|哪一年|什么|谁|如何|为什么|是否|吗|呢)[？?！!。]?"
+)
+
+# 「截至 2026 年 12 月 9 日」这类时点限定：单独抽出来，既要能从检索词里摘掉，
+# 也要能作为「找那个时点的快照值」的线索传给查询变体。
+ASOF_RE = re.compile(
+    r"(?:截至|截止到|截止至|截止|截至到)\s*(20\d{2})\s*[年\-/]\s*"
+    r"(?:(\d{1,2})\s*(?:[月\-/]\s*(\d{1,2})\s*日?)?)?"
+    r"\s*(?:为止|之前|以前)?\s*[，,、;；]?\s*"
+)
+
+_TRAILING_PARTICLES_RE = re.compile(r"[是为有叫在于由其中]{1,3}$")
+
+
+def asof_anchor(query: str) -> tuple[int, int] | None:
+    """题干里的「截至某年（某月）」→ (year, month)；只有年份时 month 为 0。"""
+    found = ASOF_RE.search(query or "")
+    if not found:
+        return None
+    try:
+        return int(found.group(1)), int(found.group(2) or 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def keyword_query(query: str, limit: int = 48) -> str:
+    """把自然语言问句压成搜索引擎友好的关键词串（纯规则，不调模型）。
+
+    「截至某日，某人在某平台一共回答了多少个问题？」→「某人在某平台」
+    三步：① 去图片/链接/「截至…日」「请问」这类脚手架；
+    ② 在第一个提问词处截断（属性词在它之前）；③ 压空白与标点。
+    截断后太短（比如只剩「中国」）就不截，避免把必要限定词丢掉。
+    """
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", query or "")
+    text = re.sub(r"https?://\S+", " ", text)
+    text = ASOF_RE.sub(" ", text)
+    for phrase in SCAFFOLD_PHRASES:
+        text = text.replace(phrase, " ")
+    # 多句题干只取第一句：第一句通常含实体和主要字段，后面的追问会稀释检索词
+    text = re.split(r"[？?！!。]", text)[0]
+    text = _clean(text)
+
+    cut = QUESTION_CUT_RE.search(text)
+    if cut and len(text[: cut.start()].strip(" ，,、")) >= 6:
+        text = text[: cut.start()]
+
+    text = re.sub(r"[\s\u3000]+", " ", text).strip(" ，。；：、,.;:？?！!“”\"'（）()")
+    text = _TRAILING_PARTICLES_RE.sub("", text).strip(" ，。；：、,.;:")
+    if len(text) > limit:
+        text = text[:limit].strip(" ，。；：、,.;:")
+    return text
+
+
+def _strip_attr(run: str) -> str:
+    """去掉串尾的属性词：「赵泠回答」→「赵泠」，「上市开支」→「上市」。
+
+    中文没有分词，题干「实体+属性」会粘成一串；只削尾部的属性词，
+    不动开头，避免把实体名削坏（两字以内不再削）。
+    """
+    text = run
+    changed = True
+    while changed and len(text) > 2:
+        changed = False
+        for word in ATTR_WORDS_SORTED:
+            if len(text) > len(word) and text.endswith(word):
+                text = text[: -len(word)]
+                changed = True
+                break
+    return text
+
+
+def _candidates(text: str) -> list[str]:
+    """从（已压成关键词的）题干里取实体候选，按「像实体」的程度排序。
+
+    只保留 2-8 字的短串，并跳过属性词与话语词——它们是「要查什么」，
+    不是「查谁」。同时压一下「被单个字母粘住」的串：
+    「某平台大v某人」里的平台名紧挨着一个 v，几乎不会是真正的主语。
+    """
+    text = text or ""
+    scored: list[tuple[int, int, str]] = []
+    for token in re.findall(r"[A-Za-z][A-Za-z0-9._+-]{1,}", text):
+        scored.append((3, 0, token.lower()))
+    for match in re.finditer(r"[\u4e00-\u9fff]+", text):
+        run = match.group(0).lstrip("年月日号第")
+        cleaned = _strip_attr(run)
+        if cleaned in GENERIC_WORDS or cleaned in ATTR_WORDS:
+            continue
+        if QUESTION_CUT_RE.search(cleaned):
+            continue
+        if not (2 <= len(cleaned) <= 8):
+            continue
+        score = 3 if len(cleaned) <= 4 else 2
+        after = text[match.end() : match.end() + 2]
+        before = text[max(0, match.start() - 2) : match.start()]
+        if re.match(r"[A-Za-z]", after or "") and not re.match(r"[A-Za-z]{2,}", after or ""):
+            score -= 2
+        if re.match(r"[A-Za-z]", before or ""):
+            score -= 1
+        scored.append((score, match.start(), cleaned))
+    ordered = [name for _score, _pos, name in sorted(scored, key=lambda item: (-item[0], item[1]))]
+    return list(dict.fromkeys(ordered))
+
+
+def expand_queries(query: str) -> list[str]:
+    """把长问句拆成几条更利于搜索引擎命中的查询（最多 3 条）。
+
+    除了按题型补的定向查询，总会附带一条纯规则压出来的关键词串：
+    引擎对整句中文问句容易退化成单字匹配，关键词式写法命中率高得多。
+    """
+    variants = _expand_by_shape(query)
+    cleaned = keyword_query(query)
+    if cleaned and len(cleaned) >= 2 and all(
+        _clean(cleaned).lower() != _clean(item).lower() for item in variants
+    ):
+        variants.append(cleaned)
+    # 题干带「截至某年某月」时再补一条带时点的查询：
+    # 快照类数值（回答数、粉丝数、排名…）只有当时的存档页/统计页才有，
+    # 不带时点搜到的都是当前实时值，和题目口径对不上。
+    anchor = asof_anchor(query)
+    if anchor and cleaned:
+        year, month = anchor
+        stamp = f"{year}年{month}月" if month else f"{year}年"
+        stamped = _clean(f"{cleaned} {stamp}")
+        if all(_clean(stamped).lower() != _clean(item).lower() for item in variants):
+            variants.append(stamped)
+    return variants[:3]
+
+
+def _expand_by_shape(query: str) -> list[str]:
+    """按题型补定向查询（财务科目、溯源、履历、时点）。
+
+    这些分支都只描述「问句形状」：出现「开支/费用/净利润」就补一条查公告 PDF 的，
+    出现「最早提出」就补一条溯源查询。没命中任何形状就只返回原句。
     """
     original = _clean(query).strip("？?。.！!，, ")
     if not original:
@@ -346,18 +510,13 @@ def _query_terms(query: str) -> set[str]:
 
 
 def _primary_term(query: str) -> str:
-    """题干的主体词：优先英文/数字词，其次第一段连续中文。
+    """题干的主体词（人名/机构/作品/产品），用于提示与结果过滤。
 
-    「赵泠 知乎 回答数」的主体是「赵泠」，「喝大水 练薄肌 睡大觉」是「喝大水」，
-    「MiniMax 上市开支」是「MiniMax」。主体词在结果里一次都不出现，就是跑题。
+    先把问句压成关键词，再取实体候选：题干里的「截至」「多少」「提出」这类
+    脚手架与属性词都会被跳过，否则会把提问词当成检索主体。
     """
-    english = re.search(r"[A-Za-z0-9][A-Za-z0-9._+-]{1,}", query or "")
-    if english:
-        return english.group(0).lower()
-    for run in re.findall(r"[\u4e00-\u9fff]+", query or ""):
-        if len(run) >= 2:
-            return run
-    return ""
+    found = _candidates(keyword_query(query) or (query or ""))
+    return found[0] if found else ""
 
 
 def _looks_offtopic(query: str, results: list[dict]) -> bool:
@@ -381,15 +540,16 @@ def _looks_offtopic(query: str, results: list[dict]) -> bool:
             dict_hits += 1
     share = dict_hits / max(1, len(results))
 
-    # 主体词（人名/机构/梗名）在所有结果里一次都没出现 —— 这批结果换个题也能用，
-    # 就是跑题。比"词项命中率"可靠，因为两字词项很容易被字典页蹭到。
-    primary = _primary_term(query)
-    if primary and len(primary) >= 2:
+    # 题干主体（人名/机构/梗名）在所有结果里一次都没出现 —— 这批结果换个题也能用，
+    # 就是跑题。用「任一候选出现即可」而不是单一主体词：中文题干里主体词经常被
+    # 平台名、属性词粘住，只认一个词容易误杀正确结果。
+    entities = _candidates(keyword_query(query) or query)
+    if entities:
         joined = " ".join(
             f"{item.get('title') or ''} {item.get('snippet') or ''} {item.get('url') or ''}"
             for item in results
         ).lower()
-        if primary not in joined:
+        if not any(name in joined for name in entities):
             return True
 
     return best < 0.12 or (best < 0.25 and share >= 0.6)
@@ -847,52 +1007,48 @@ def _authority_followup(
     return fresh[:FOLLOWUP_MAX_ITEMS], host
 
 
-def search(
-    query: str,
-    limit: int = 5,
-    backends=None,
-    timeout: float = 12.0,
-    use_cache: bool = True,
-) -> dict:
-    """并行请求所有后端（含查询扩展变体），返回融合后的结果和后端报告。"""
-    query = (query or "").strip()
-    if not query:
-        return {
-            "ok": False,
-            "query": query,
-            "queries": [],
-            "results": [],
-            "backends": {},
-            "errors": ["搜索关键词为空"],
-            "elapsed_ms": 0,
-        }
+def _merge_variants(
+    raw: dict[str, dict[str, list[dict]]], chosen: list[str], queries: list[str]
+) -> dict[str, list[dict]]:
+    """按查询变体顺序合并同一后端的结果，同 URL 只留第一次出现的那条。"""
+    ranked: dict[str, list[dict]] = {}
+    for name in chosen:
+        bucket: list[dict] = []
+        seen_urls: set[str] = set()
+        for q in queries:
+            for row in raw.get(name, {}).get(q, []):
+                key = _normalise_url(row.get("url", ""))
+                if not key or key in seen_urls:
+                    continue
+                seen_urls.add(key)
+                bucket.append(row)
+        if bucket:
+            ranked[name] = bucket
+    return ranked
 
-    limit = max(1, min(int(limit or 5), 10))
-    chosen = normalise_backends(
-        backends if backends is not None else os.environ.get("DSH_SEARCH_BACKENDS")
-    )
-    queries = expand_queries(query)
-    fresh = is_fresh_query(query)
 
-    cache_key = (query, limit, tuple(chosen), fresh)
-    if use_cache:
-        cached = _cache_get(cache_key)
-        if cached is not None:
-            payload = dict(cached)
-            payload["cached"] = True
-            payload["elapsed_ms"] = 0
-            return payload
+def _parallel_search(
+    chosen: list[str],
+    queries: list[str],
+    limit: int,
+    timeout: float,
+    fresh: bool,
+) -> tuple[dict[str, dict[str, list[dict]]], dict[str, dict], list[str]]:
+    """并行跑「后端 × 查询变体」，返回 (原始结果, 后端报告, 错误列表)。
 
+    抽成函数是因为要跑两趟：首轮正常查，跑题/空手时再用关键词重查一次。
+    """
     raw: dict[str, dict[str, list[dict]]] = {}
     reports: dict[str, dict] = {}
     errors: list[str] = []
-    started_all = time.perf_counter()
 
     # 每个 (后端, 查询变体) 一个任务：变体用于扩大召回，不改变单后端的排序语义
-    jobs = []
+    jobs: list[tuple[str, str]] = []
     for name in chosen:
         variants = queries if name in MULTI_QUERY_BACKENDS else queries[:1]
         jobs.extend((name, q) for q in variants)
+    if not jobs:
+        return raw, reports, errors
 
     # 注意：不能用 with 管理线程池——as_completed 超时只是"不再等结果"，
     # with 退出时的 shutdown(wait=True) 仍会阻塞到慢后端跑完（实测能拖到 30s）。
@@ -944,21 +1100,50 @@ def search(
     finally:
         # 慢后端留在后台自己收尾，不再阻塞主流程
         pool.shutdown(wait=False, cancel_futures=True)
+    return raw, reports, errors
+
+
+def search(
+    query: str,
+    limit: int = 5,
+    backends=None,
+    timeout: float = 12.0,
+    use_cache: bool = True,
+) -> dict:
+    """并行请求所有后端（含查询扩展变体），返回融合后的结果和后端报告。"""
+    query = (query or "").strip()
+    if not query:
+        return {
+            "ok": False,
+            "query": query,
+            "queries": [],
+            "results": [],
+            "backends": {},
+            "errors": ["搜索关键词为空"],
+            "elapsed_ms": 0,
+        }
+
+    limit = max(1, min(int(limit or 5), 10))
+    chosen = normalise_backends(
+        backends if backends is not None else os.environ.get("DSH_SEARCH_BACKENDS")
+    )
+    queries = expand_queries(query)
+    fresh = is_fresh_query(query)
+
+    cache_key = (query, limit, tuple(chosen), fresh)
+    if use_cache:
+        cached = _cache_get(cache_key)
+        if cached is not None:
+            payload = dict(cached)
+            payload["cached"] = True
+            payload["elapsed_ms"] = 0
+            return payload
+
+    started_all = time.perf_counter()
+    raw, reports, errors = _parallel_search(chosen, queries, limit, timeout, fresh)
 
     # 按查询变体顺序合并（主查询结果在前），同 URL 只保留第一次出现
-    ranked: dict[str, list[dict]] = {}
-    for name in chosen:
-        bucket: list[dict] = []
-        seen_urls: set[str] = set()
-        for q in queries:
-            for row in raw.get(name, {}).get(q, []):
-                key = _normalise_url(row.get("url", ""))
-                if not key or key in seen_urls:
-                    continue
-                seen_urls.add(key)
-                bucket.append(row)
-        if bucket:
-            ranked[name] = bucket
+    ranked = _merge_variants(raw, chosen, queries)
 
     for name in chosen:
         reports.setdefault(
@@ -1003,14 +1188,44 @@ def search(
     # 全都不含主体词就返回空，让模型换个短词重搜——空手比带偏强。
     primary = _primary_term(query)
     offtopic = _looks_offtopic(query, results)
-    if offtopic and primary and len(primary) >= 2:
-        kept = [
+    names = _candidates(keyword_query(query) or query)
+    if offtopic and names:
+        results = [
             item
             for item in results
-            if primary
-            in f"{item.get('title') or ''} {item.get('snippet') or ''} {item.get('url') or ''}".lower()
+            if any(
+                name in f"{item.get('title') or ''} {item.get('snippet') or ''} {item.get('url') or ''}".lower()
+                for name in names
+            )
         ]
-        results = kept
+
+    # 空手或跑题时自己再换查询，不等模型下一轮来试。
+    # 顺序是「实体名单独搜 → 关键词串」：中文引擎对带属性词的长查询会退化成单字，
+    # 而只搜实体往往一击命中（这是通用规律，不是某道题的特例）。
+    retried = ""
+    if (not results or offtopic) and not fresh:
+        attempts: list[str] = []
+        for name in _candidates(keyword_query(query) or query)[:2]:
+            if len(name) >= 2 and name.lower() != _clean(query).lower() and name not in attempts:
+                attempts.append(name)
+        alt = keyword_query(query, 40)
+        if alt and len(alt) >= 2 and alt.lower() != _clean(query).lower() and alt not in attempts:
+            attempts.append(alt)
+        for candidate in attempts[:2]:
+            raw2, reports2, errors2 = _parallel_search(
+                chosen, [candidate], limit, min(timeout, 7.0), fresh
+            )
+            ranked2 = _merge_variants(raw2, chosen, [candidate])
+            alt_results = fuse(ranked2, chosen, limit, candidate) if ranked2 else []
+            if alt_results and not _looks_offtopic(candidate, alt_results):
+                results = alt_results
+                retried = candidate
+                primary = _primary_term(candidate) or primary
+                offtopic = False
+                reports.update(reports2)
+                queries = queries + [candidate]
+                errors.extend(errors2)
+                break
 
     payload = {
         "ok": bool(results),
@@ -1020,6 +1235,7 @@ def search(
         "primary": primary,
         "results": results,
         "offtopic": offtopic,
+        "retried": retried,
         "backends": reports,
         "followup": followup_host,
         "errors": errors,

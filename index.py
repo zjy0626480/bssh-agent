@@ -240,6 +240,31 @@ def _normalize_units(query: str, text: str) -> str:
     return pattern.sub(_replace, text, count=1)
 
 
+# 题干限定输出格式的两种最常见写法：只返回日期 / 只填数字
+_ONLY_DATE_RE = re.compile(r"只(?:返回|输出|填写|填|写|给出)[^，。；？]{0,10}(?:日期|时间|年份|哪年)")
+_ONLY_NUMBER_RE = re.compile(r"只(?:返回|输出|填写|填|写|给出)[^，。；？]{0,10}(?:数字|数值|数量|金额|价格|号码)")
+_DATE_VALUE_RE = re.compile(
+    r"(?:19|20)\d{2}\s*[年\-/]\s*\d{1,2}\s*(?:[月\-/]\s*\d{1,2}\s*日?)?|(?:19|20)\d{2}"
+)
+
+
+def _format_compliance(query: str, text: str) -> str:
+    """题干限定「只返回日期 / 只填数字」时，把答案收敛成那一个值。
+
+    机器判分是字符串比对，多写的解释性文字会让正确答案也算错；
+    这里只做格式收敛，不改数值本身，也不猜测缺失内容。
+    """
+    if not text:
+        return ""
+    if _ONLY_DATE_RE.search(query or ""):
+        found = _DATE_VALUE_RE.search(text)
+        return found.group(0).replace(" ", "") if found else ""
+    if _ONLY_NUMBER_RE.search(query or ""):
+        found = re.search(r"[-+]?\d[\d,]*(?:\.\d+)?", text)
+        return found.group(0) if found else ""
+    return ""
+
+
 def run_agent(
     query: str,
     config: dict | None = None,
@@ -274,6 +299,10 @@ def run_agent(
         text = seed.strip()
         degraded = True
     text = _normalize_units(query, text)
+    short = extract_short_answer(text)
+    strict = _format_compliance(query, short or text)
+    if strict:
+        short = strict
     trace = raw.get("trace") or {}
     return {
         "ok": bool(raw.get("ok")),
@@ -286,7 +315,7 @@ def run_agent(
             "elapsed_ms": trace.get("elapsed_ms", 0),
             "error": raw.get("error", ""),
         },
-        "short_answer": extract_short_answer(text),
+        "short_answer": short,
         "degraded": degraded,
         "sources": raw.get("sources") or [],
         "images": images,

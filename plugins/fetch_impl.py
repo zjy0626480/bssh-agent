@@ -24,7 +24,7 @@ import subprocess
 import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import requests
 from lxml import html as LH
@@ -240,6 +240,68 @@ def _decode(raw: bytes, encoding: str | None) -> str:
     if not encoding or encoding.lower() in ("iso-8859-1", "latin-1", "ascii"):
         encoding = "utf-8"
     return raw.decode(encoding, errors="replace")
+
+
+# ---------------- 页面内的「原始文件」链接 ----------------
+# 报道页只写大盘数字，具体科目金额、条款原文、完整名单往往在它链到的
+# 公告/年报/白皮书 PDF 里。这里只按结构特征（扩展名、锚文本、URL 路径）识别，
+# 不认任何具体站点——换任何行业、任何语种都成立。
+
+DOC_EXT = (".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx", ".csv")
+DOC_WORDS = (
+    "公告", "年报", "年度报告", "中期报告", "中报", "季报", "财报", "业绩", "招股",
+    "章程", "披露", "白皮书", "蓝皮书", "报告全文", "全文", "下载",
+    "annual report", "interim report", "financial statement", "announcement",
+    "filing", "prospectus", "white paper", "full report", "results",
+)
+DOC_LINK_LIMIT = 6
+
+
+def _doc_links(text: str, base_url: str, focus: str = "", limit: int = DOC_LINK_LIMIT) -> list[dict]:
+    """从 HTML 里挑出可能是「原始文件」的链接，按可能性排序返回。
+
+    返回 [{"url": 绝对地址, "text": 锚文本}]。判定只看结构：
+    扩展名像文档 +3、锚文本/路径含文档词 +2、命中 focus 关键词 +1，
+    总分 >= 2 才收（导航栏里大量 "关于我们" 这类链接会被滤掉）。
+    """
+    if not text or "<a" not in text.lower():
+        return []
+    try:
+        tree = LH.fromstring(text)
+    except Exception:
+        return []
+
+    focus_terms = [w for w in re.split(r"[\s，。、,;；:：]+", focus or "") if len(w) >= 2]
+    scored: list[tuple[int, dict]] = []
+    seen: set[str] = set()
+
+    for node in tree.xpath("//a[@href]"):
+        href = (node.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        url = urljoin(base_url, href).split("#")[0]
+        if not url.lower().startswith("http"):
+            continue
+        label = _collapse(node.text_content() or "")
+        if len(label) > 80:
+            continue
+        path = urlparse(url).path.lower()
+        haystack = f"{label} {path}".lower()
+
+        score = 0
+        if path.endswith(DOC_EXT):
+            score += 3
+        if any(word in haystack for word in DOC_WORDS):
+            score += 2
+        if focus_terms and any(term.lower() in haystack for term in focus_terms):
+            score += 1
+        if score < 2 or url in seen:
+            continue
+        seen.add(url)
+        scored.append((score, {"url": url, "text": label[:80] or url.rsplit("/", 1)[-1][:60]}))
+
+    scored.sort(key=lambda item: -item[0])
+    return [item for _score, item in scored[:limit]]
 
 
 def _quality(chars: int, paragraphs: int) -> str:
@@ -670,13 +732,16 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
         }
 
     title = ""
+    doc_links: list[dict] = []
     try:
         if "json" in content_type:
             data = json.loads(_decode(raw, response.encoding))
             flat = _flatten_json(data)
             text = "\n".join(flat) if flat else json.dumps(data, ensure_ascii=False)
         elif "html" in content_type or "xml" in content_type or looks_html:
-            title, text = _extract_html(_decode_html(raw, response.encoding))
+            markup = _decode_html(raw, response.encoding)
+            title, text = _extract_html(markup)
+            doc_links = _doc_links(markup, response.url, focus)
         else:
             text = _collapse(_decode(raw, response.encoding))
     except Exception as exc:
@@ -722,6 +787,7 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
         "quality": _quality(total_chars, paragraphs),
         "truncated": truncated,
         "text": visible,
+        "doc_links": doc_links,
         "elapsed_ms": int((time.perf_counter() - started) * 1000),
     }
 
