@@ -332,12 +332,27 @@ def _query_terms(query: str) -> set[str]:
     return {term for term in terms if len(term) >= 2 or term.isdigit()}
 
 
+def _primary_term(query: str) -> str:
+    """题干的主体词：优先英文/数字词，其次第一段连续中文。
+
+    「赵泠 知乎 回答数」的主体是「赵泠」，「喝大水 练薄肌 睡大觉」是「喝大水」，
+    「MiniMax 上市开支」是「MiniMax」。主体词在结果里一次都不出现，就是跑题。
+    """
+    english = re.search(r"[A-Za-z0-9][A-Za-z0-9._+-]{1,}", query or "")
+    if english:
+        return english.group(0).lower()
+    for run in re.findall(r"[\u4e00-\u9fff]+", query or ""):
+        if len(run) >= 2:
+            return run
+    return ""
+
+
 def _looks_offtopic(query: str, results: list[dict]) -> bool:
     """粗略判断这批结果是否根本没命中题干主体。
 
     典型退化：中文引擎把长查询拆成单字，返回「赵（汉语汉字）」这类字典页，
     表面上"有结果"，实际一条都用不上。这里只用与题目无关的通用信号：
-    题干词项在结果里的命中率，以及字典类词条的占比。
+    题干词项在结果里的命中率、字典类词条的占比，以及主体词是否完全不出现。
     """
     if not results:
         return True
@@ -352,6 +367,18 @@ def _looks_offtopic(query: str, results: list[dict]) -> bool:
         elif any(mark in title for mark in DICT_TITLE_MARKS):
             dict_hits += 1
     share = dict_hits / max(1, len(results))
+
+    # 主体词（人名/机构/梗名）在所有结果里一次都没出现 —— 这批结果换个题也能用，
+    # 就是跑题。比"词项命中率"可靠，因为两字词项很容易被字典页蹭到。
+    primary = _primary_term(query)
+    if primary and len(primary) >= 2:
+        joined = " ".join(
+            f"{item.get('title') or ''} {item.get('snippet') or ''} {item.get('url') or ''}"
+            for item in results
+        ).lower()
+        if primary not in joined:
+            return True
+
     return best < 0.12 or (best < 0.25 and share >= 0.6)
 
 
@@ -615,9 +642,13 @@ def _search_bocha(
 ) -> list[dict]:
     """博查（BochaAI）Web Search：面向 AI 的中文索引，国内可直连。
 
-    它把 snippet 提到了最长 500 字原文，快照类问题的具体数值就在里面，
-    所以优先用 snippet；summary 是二次概括，会把 21,477 这种精度抹成"两万多"，
-    只在没有 snippet 时兜底。
+    实测特征（决定接入方式）：
+    - summary 约 800 字，是「与问题语义最相关」的正文摘要；snippet 只有约 100 字，
+      多是文章开头。所以 summary 优先。
+    - 摘要会剥掉署名（人名/单位），所以「谁提出了 XX」这类题必须再抓一次正文，
+      博查只负责告诉我们「哪篇文章」。
+    - 不支持 site: 语法；对低曝光人名（如知乎大 V）几乎没有索引，
+      这类查询要靠别的后端补。
     """
     load_env()
     api_key = os.environ.get("BOCHA_API_KEY")
@@ -663,12 +694,14 @@ def _search_bocha(
             continue
         snippet = _clean(row.get("snippet") or "")
         summary = _clean(row.get("summary") or "")
-        text = snippet or summary
+        # 实测：summary 约 800 字且是「与问题语义最相关」的正文摘要，snippet 只有约 100 字
+        # 且基本是文章开头。答案是「哪篇文章 + 正文细节」，所以 summary 优先，snippet 兜底。
+        text = summary or snippet
         items.append(
             {
                 "title": _clean(row.get("name") or ""),
                 "url": url,
-                "snippet": text[:500],
+                "snippet": text[:700],
                 "date": (row.get("datePublished") or "")[:10],
             }
         )

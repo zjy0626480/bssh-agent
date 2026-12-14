@@ -59,9 +59,9 @@ def _handle(args: dict, ctx) -> ToolResult:
         tag = f"〔{'·'.join(marks)}〕" if marks else ""
         lines.append(
             f"{index}. {tag}{item['title']} [{'/'.join(item.get('sources', []))}]\n"
-            f"   {item['url']}\n   {' '.join((item.get('snippet') or '').split())[:260]}"
+            f"   {item['url']}\n   {' '.join((item.get('snippet') or '').split())[:340]}"
         )
-    return ToolResult(ok=True, content="\n".join(lines)[:2200], data={"report": report})
+    return ToolResult(ok=True, content="\n".join(lines)[:2600], data={"report": report})
 
 
 def tools() -> list[ToolSpec]:
