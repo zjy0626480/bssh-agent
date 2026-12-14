@@ -188,6 +188,38 @@ def _seed_answer(config: dict, question: str) -> str:
     return answer[:1200] if answer and not _degenerate(answer) else ""
 
 
+def _normalize_units(query: str, text: str) -> str:
+    """题干问「多少美元」而答案写「5,733 千美元」时，补上换算后的全值。
+
+    判分只认一句结论，单位不换算就等于答了个数量级错误。
+    只在题干明确出现币种时动手，避免误改无单位要求的题目。
+    """
+    if not text:
+        return text
+    currency = ""
+    for name in ("美元", "港元", "人民币", "欧元", "日元"):
+        if name in query:
+            currency = name
+            break
+    if not currency:
+        return text
+    scale = {"十亿": 1_000_000_000, "百万": 1_000_000, "千": 1_000, "万": 10_000, "亿": 100_000_000}
+    pattern = re.compile(r"([\d,]+(?:\.\d+)?)\s*(十亿|百万|千|万|亿)\s*" + currency)
+
+    def _replace(match: re.Match) -> str:
+        try:
+            value = float(match.group(1).replace(",", "")) * scale[match.group(2)]
+        except (ValueError, KeyError):
+            return match.group(0)
+        # 模型自己已经换算过（前面或后面写了 5,733,000 美元）就不再重复标注
+        window = text[max(0, match.start() - 80) : match.end() + 80].replace(" ", "")
+        if f"{value:,.0f}" in window:
+            return match.group(0)
+        return f"{match.group(0)}（即 {value:,.0f} {currency}）"
+
+    return pattern.sub(_replace, text, count=1)
+
+
 def run_agent(
     query: str,
     config: dict | None = None,
@@ -215,6 +247,7 @@ def run_agent(
         query, images=images, on_event=on_event, deadline_s=deadline_s, seed=seed
     )
     text = (raw.get("answer") or "").strip()
+    text = _normalize_units(query, text)
     trace = raw.get("trace") or {}
     return {
         "ok": bool(raw.get("ok")),

@@ -17,7 +17,11 @@
 from __future__ import annotations
 
 import json
+import os
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from urllib.parse import urlparse
@@ -195,6 +199,129 @@ def _quality(chars: int, paragraphs: int) -> str:
     return "low"
 
 
+def _to_simplified(text: str) -> str:
+    """繁转简，只在长度不变时使用（逐字替换，索引可一一对应）。"""
+    try:
+        from zhconv import convert
+
+        converted = convert(text, "zh-cn")
+        return converted if len(converted) == len(text) else text
+    except Exception:
+        return text
+
+
+def _focus_window(text: str, focus: str, max_chars: int) -> str:
+    """长文（PDF / 公告）里只留命中关键词的段落。
+
+    财报一页几十行数字，整篇塞进上下文会把关键那行挤出窗口；
+    围绕每个命中点取上下文再拼起来，既省 token 又不丢原文表述。
+    香港/台湾文档多用繁体（「開支」），比词前先统一成简体再定位。
+    """
+    keys = [part.strip() for part in re.split(r"[\s,，、;；|]+", focus or "") if len(part.strip()) >= 2]
+    if not keys or not text:
+        return text[:max_chars]
+    haystack = _to_simplified(text)
+    # 整词没命中时逐级缩短（「上市开支」→「上市」），避免简繁/用词差异导致定位失效
+    attempts: list[str] = []
+    for key in keys[:6]:
+        plain = _to_simplified(key)
+        for size in (len(plain), 4, 3, 2):
+            piece = plain[:size]
+            if len(piece) >= 2 and piece not in attempts:
+                attempts.append(piece)
+    spans: list[tuple[int, int]] = []
+    for key in attempts:
+        start = 0
+        while True:
+            hit = haystack.find(key, start)
+            if hit < 0:
+                break
+            spans.append((max(0, hit - 260), min(len(text), hit + 460)))
+            start = hit + len(key)
+            if len(spans) >= 8:
+                break
+        if len(spans) >= 4:
+            break
+    if not spans:
+        return text[:max_chars]
+    spans.sort()
+    merged: list[list[int]] = []
+    for begin, end in spans:
+        if merged and begin <= merged[-1][1] + 80:
+            merged[-1][1] = max(merged[-1][1], end)
+        else:
+            merged.append([begin, end])
+    pieces = [text[begin:end] for begin, end in merged]
+    joined = "\n…\n".join(pieces)
+    return joined[:max_chars] if len(joined) > max_chars else joined
+
+
+def _pdf_text(raw: bytes, focus: str = "", max_chars: int = 6000) -> tuple[str, str]:
+    """用 pdftotext 抽 PDF 文本。
+
+    财报、政府公告、BIPM 决议基本都是 PDF，之前直接按"不支持的内容类型"拒掉，
+    等于把最权威的一手材料挡在门外。系统自带 poppler 时走本地解析，零依赖。
+    """
+    if not shutil.which("pdftotext"):
+        return "", ""
+    path = ""
+    try:
+        with tempfile.NamedTemporaryFile(suffix=".pdf", delete=False) as handle:
+            handle.write(raw)
+            path = handle.name
+        completed = subprocess.run(
+            ["pdftotext", "-layout", "-f", "1", "-l", "80", path, "-"],
+            capture_output=True,
+            timeout=45,
+        )
+        text = completed.stdout.decode("utf-8", "ignore")
+    except (OSError, subprocess.SubprocessError):
+        return "", ""
+    finally:
+        if path and os.path.exists(path):
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
+    text = _collapse(text)
+    if not text:
+        return "", ""
+    return text, _focus_window(text, focus, max_chars)
+
+
+def _proxy_text(url: str, timeout: float = 15.0) -> dict | None:
+    """最后一道兜底：让公开的文本提取代理去读被反爬挡住的页面。
+
+    只对站点的公开页面做一次额外尝试，拿到的同样是页面原文，
+    与搜索引擎摘要一样属于"第三方抓取"，不涉及模型调用。
+    """
+    try:
+        response = requests.get(
+            f"https://r.jina.ai/{url}",
+            headers={"User-Agent": USER_AGENT, "Accept": "text/plain"},
+            timeout=(6, timeout),
+        )
+        response.raise_for_status()
+        text = _clean_lines(_collapse(response.text))
+    except requests.RequestException:
+        return None
+    if len(text) < 200:
+        return None
+    return {
+        "ok": True,
+        "url": url,
+        "status": response.status_code,
+        "content_type": "text/plain",
+        "title": "",
+        "chars": len(text),
+        "paragraphs": text.count("\n") + 1,
+        "quality": _quality(len(text), text.count("\n") + 1),
+        "truncated": False,
+        "text": text,
+        "via": "proxy",
+    }
+
+
 def _json_fallback(url: str, timeout: float):
     """反爬站点回退：页面被 403 挡掉时，改调它自己的公开 JSON 接口。
 
@@ -255,7 +382,7 @@ def _flatten_json(data, prefix: str = "", depth: int = 0) -> list[str]:
     return lines
 
 
-def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0) -> dict:
+def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "") -> dict:
     url = (url or "").strip()
     parsed = urlparse(url)
     if parsed.scheme not in ("http", "https") or not parsed.netloc:
@@ -269,11 +396,12 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0) -> dict:
     started = time.perf_counter()
     # 知乎这类站点只对移动端 UA 放行（桌面 UA 必 403），按域名切换
     agent_ua = ANTI_BOT_UA if parsed.netloc.lower().endswith("zhihu.com") else USER_AGENT
-    try:
+
+    def _get(ua: str):
         response = requests.get(
             url,
             headers={
-                "User-Agent": agent_ua,
+                "User-Agent": ua,
                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
                 "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
             },
@@ -282,33 +410,88 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0) -> dict:
             allow_redirects=True,
         )
         response.raise_for_status()
+        return response
+
+    response = None
+    error_text = ""
+    try:
+        response = _get(agent_ua)
     except requests.RequestException as exc:
-        fallback = _json_fallback(url, timeout)
-        if fallback is None:
+        status = getattr(getattr(exc, "response", None), "status_code", 0) or 0
+        error_text = f"{type(exc).__name__}: {exc}"
+        # 只有"被挡住"才值得换身份重试；404 再试也是白花时间
+        if status in (401, 403, 429) and agent_ua != ANTI_BOT_UA:
+            try:
+                response = _get(ANTI_BOT_UA)
+            except requests.RequestException as second:
+                error_text = f"{type(second).__name__}: {second}"
+        if response is None:
+            response = _json_fallback(url, timeout)
+        if response is None:
+            # 站点级反爬（UNESCO、百科、政务站常见）：交给文本代理读一次
+            proxied = _proxy_text(url, timeout)
+            if proxied is not None:
+                focused = _focus_window(proxied["text"], focus, max(max_chars, 6000))
+                proxied["chars"] = len(proxied["text"])
+                proxied["text"] = focused[:max_chars]
+                proxied["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
+                return proxied
             return {
                 "ok": False,
                 "url": url,
-                "error": f"{type(exc).__name__}: {exc}",
+                "error": error_text,
                 "elapsed_ms": int((time.perf_counter() - started) * 1000),
             }
-        response = fallback
 
     content_type = (response.headers.get("Content-Type") or "").lower()
+    is_pdf = (
+        "application/pdf" in content_type
+        or parsed.path.lower().endswith(".pdf")
+        or "pdf" in content_type
+    )
     chunks: list[bytes] = []
     total = 0
     download_truncated = False
+    pdf_cap = 12_000_000 if is_pdf else MAX_BYTES
     try:
         for chunk in response.iter_content(64 * 1024):
             if not chunk:
                 continue
             chunks.append(chunk)
             total += len(chunk)
-            if total >= MAX_BYTES:
+            if total >= pdf_cap:
                 download_truncated = True
                 break
     finally:
         response.close()
     raw = b"".join(chunks)
+
+    # PDF 先接住：财报/公告/决议多半只有 PDF，拒掉等于丢掉一手材料
+    if is_pdf or raw[:5] == b"%PDF-":
+        pdf_text, focused = _pdf_text(raw, focus=focus, max_chars=max(max_chars, 6000))
+        if pdf_text:
+            name = parsed.path.rsplit("/", 1)[-1] or "document.pdf"
+            return {
+                "ok": True,
+                "url": response.url,
+                "status": response.status_code,
+                "content_type": "application/pdf",
+                "title": name,
+                "chars": len(focused or pdf_text),
+                "paragraphs": (focused or pdf_text).count("\n") + 1,
+                "quality": _quality(len(focused or pdf_text), (focused or pdf_text).count("\n") + 1),
+                "truncated": True,
+                "text": (focused or pdf_text)[:max_chars],
+                "pdf_pages_text": len(pdf_text),
+                "elapsed_ms": int((time.perf_counter() - started) * 1000),
+            }
+        return {
+            "ok": False,
+            "url": response.url,
+            "status": response.status_code,
+            "error": "PDF 文本抽取失败（可能是扫描件）",
+            "elapsed_ms": int((time.perf_counter() - started) * 1000),
+        }
 
     looks_html = b"<html" in raw[:2000].lower() or b"<!doctype" in raw[:2000].lower()
     if not looks_html and any(
@@ -388,6 +571,7 @@ def fetch_best(
     min_chars: int = 200,
     on_attempt=None,
     parallel: bool = True,
+    focus: str = "",
 ) -> dict:
     """并行试抓多个候选，按原始顺序返回第一个正文可用的页面。
 
@@ -412,7 +596,7 @@ def fetch_best(
         pool = ThreadPoolExecutor(max_workers=len(candidates))
         try:
             futures = {
-                pool.submit(fetch, url, max_chars, timeout): position
+                pool.submit(fetch, url, max_chars, timeout, focus): position
                 for position, url in enumerate(candidates)
             }
             pending = set(futures)
@@ -441,8 +625,8 @@ def fetch_best(
         finally:
             pool.shutdown(wait=False, cancel_futures=True)
     else:
-        for index, url in enumerate(candidates):
-            pages[index] = fetch(url, max_chars=max_chars, timeout=timeout)
+        for position, url in enumerate(candidates):
+            pages[position] = fetch(url, max_chars=max_chars, timeout=timeout, focus=focus)
 
     attempts: list[dict] = []
     chosen: dict | None = None

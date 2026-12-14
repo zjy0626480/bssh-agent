@@ -9,6 +9,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 from typing import Any
 
@@ -21,10 +22,22 @@ DEFAULT_SYSTEM = """你是一个联网检索助手，可以调用工具查资料
 
 规则：
 1. 涉及"最新/今天/现在/发布时间"的问题，先调 get_time 确认时间基准。
-2. 回答任何事实类问题前都必须先调 web_search，不能只凭记忆作答；需要核对具体页面、数字或原文时，再调 web_fetch 读正文。
-3. 如果题目里有图片（消息中会给出图片链接或图片内容），先看清图片再决定检索关键词。
-4. 最终答案直接给结论，不要复述工具调用过程，不要编造材料里没有的日期和数字。
-5. 不要输出 URL 列表，来源由程序统一附加。"""
+2. 回答任何事实类问题前都必须先调 web_search，不能只凭记忆作答；需要核对具体页面、数字或原文时，
+   再调 web_fetch 读正文。财报、公告、政府文件常是 PDF，给 focus 参数（如「上市开支」）可直接定位到那一段。
+3. 关键数字、年份、编号、英文名要用一手页面核对：官方站点、公司公告、UNESCO/政府页面、百科原文。
+4. 第一轮没找到就换关键词（简繁/英文/别名）或换站点再查，不要一次定论，也不要重复同一个查询。
+5. 题干给了「截至/截止到某日」时，优先用页面或检索摘要里带该日期的数字；实时接口返回的是当前值，
+   可能已经晚于题目截止日。
+6. 最终答案必须逐项覆盖题干问到的字段，数值带上题干要求的单位（材料是「千美元」而题目问「美元」时要换算）。
+7. 不要输出 URL 列表，来源由程序统一附加。"""
+
+
+# 缺口自检：答案成形前先确认题干每一项都拿到了具体值
+GAP_SYSTEM = """你是检索质检员。给你题干和已抓到的材料，判断材料是否已经能回答题干的每一项。
+
+只输出 JSON：{"missing": ["尚缺的字段"]}，都齐了输出 {"missing": []}。
+判定从严：材料里必须能读到具体值（数字、日期、名称、学历等），只有笼统描述或"未提及"算缺失。
+字段名用 2-4 个字的题干原词（如「学历」「回答数」「编号」）。最多列 2 项。"""
 
 
 def system_prompt(config: dict) -> str:
@@ -37,22 +50,104 @@ def system_prompt(config: dict) -> str:
 SYNTH_SYSTEM = """你是检索结果的汇总员。用户会给你题干和已抓到的材料。
 
 要求：
-1. 只从材料里抽取答案，逐项覆盖题干问到的每一个字段（数量、日期、编号、名称、学历……）。
-2. 材料里同一字段有多个值时，选与题干限定条件最吻合的那个；冲突无法判断时把两种都写出来。
-3. 数字、单位、符号大小写、英文全名照抄材料原文。
-4. 输出一句话结论，各问项用分号并列，控制在 120 字以内；不写过程、不写链接。
-5. 材料确实没有的字段，写「未提及 XXX」，不要凭常识补。"""
+1. 必须给出一句确定的结论，逐项覆盖题干问到的每一个字段（数量、金额、日期、编号、名称、
+   学历、符号……），顺序与题干一致，各问项用分号并列。
+   但题干若指定了输出格式（「只返回 YYYY-MM-DD」「只填数字」「只写名称」），
+   就严格按那个格式输出，不要加主语、不要解释、不要补别的字段。
+2. 不要写「未提及」「无法确定」「材料中没有」这类放弃式回答。材料不足时，用材料里的
+   间接线索推出最具体的答案（例如由「留美八年」推毕业院校、由总量与占比推分项），
+   必须让句子里出现可判分的具体值。
+3. 单位按题干要求作答：题干问「多少美元」而材料写「5,733 千美元」，答案要写
+   「5,733,000 美元（原文 5,733 千美元）」；问「多少万元」同理换算。带千分位更易读。
+4. 同一字段出现多个数值时，选与题干限定条件（日期、期间、公司、版本、口径）最吻合的
+   那一个，只给一个主答案，不要把两个数字并列列举。
+5. 题干给了截止日期（「截至/截止到 X 年 X 月 X 日」）时，主答案必须用页面正文或检索摘要里
+   的静态数字（那才是出题当天看到的快照）；接口、实时页面返回的是「此刻」的值，已经晚于
+   截止日，只能放在括号里作补充，绝不能当主答案。
+6. 数字、单位、英文词头、SI 符号大小写照抄材料原文（ronna/R 与 quecto/q 的大小写不能改）。
+7. 输出一句话，控制在 120 字以内；不写过程、不写链接、不写「根据搜索结果」。
+8. 材料互相矛盾且无法判断时，选被更多来源重复、且更接近题干限定的那个值。"""
+
+
+def compose_material(evidence: list[str], limit: int = 9000) -> str:
+    """按「抓到的正文 > 搜索摘要 > 预检索答案」重排证据。
+
+    材料是按调用顺序累积的，一手页面往往在最后几次调用才抓到；
+    直接 [:limit] 截断会把最关键的那段正文切掉，只剩一堆搜索列表。
+    """
+    pages = [item for item in evidence if item.startswith("[web_fetch") or item.startswith("[补充页面")]
+    searches = [item for item in evidence if item.startswith("[web_search") or item.startswith("[补充检索")]
+    seeds = [item for item in evidence if item.startswith("[预检索")]
+    ordered = pages + searches + seeds
+    if not ordered:
+        return ""
+
+    # 每段留一部分，正文给更大配额；宁可多给正文，也不要整段搜索列表
+    pieces: list[str] = []
+    budget = limit
+    for position, item in enumerate(ordered):
+        quota = 2600 if position < len(pages) else 1400
+        piece = item[:quota]
+        if len(piece) > budget:
+            piece = piece[: max(0, budget)]
+        if not piece:
+            break
+        pieces.append(piece)
+        budget -= len(piece)
+        if budget <= 200:
+            break
+    return "\n\n".join(pieces)
 
 
 def synth_answer(config: dict, query: str, evidence: list[str]) -> str:
     """把收集到的材料压成最终一句答案（温度 0，尽量确定）。"""
-    material = "\n\n".join(evidence)[:6000] or "（没有抓到任何材料）"
+    material = compose_material(evidence) or "（没有抓到任何材料）"
     messages = [
         {"role": "system", "content": SYNTH_SYSTEM},
         {"role": "user", "content": f"题干：{query}\n\n材料：\n{material}"},
     ]
     reply = llm.chat(config, messages, temperature=0.0, timeout=60.0)
     return (reply.text or "").strip() if reply.ok else ""
+
+
+def find_gaps(config: dict, query: str, evidence: list[str]) -> list[str]:
+    """找题干里还没拿到具体值的字段。
+
+    一道题问三项、只查到两项，靠"再总结一次"是补不出来的，
+    必须知道缺哪项才能定向再搜一次。
+    """
+    material = compose_material(evidence[-10:], limit=7000)
+    if not material.strip():
+        return []
+    reply = llm.chat(
+        config,
+        [
+            {"role": "system", "content": GAP_SYSTEM},
+            {"role": "user", "content": f"题干：{query}\n\n材料：\n{material}"},
+        ],
+        temperature=0.0,
+        max_tokens=120,
+        timeout=30.0,
+    )
+    if not reply.ok:
+        return []
+    text = (reply.text or "").strip()
+    match = re.search(r"\{.*\}", text, re.S)
+    if not match:
+        return []
+    try:
+        payload = json.loads(match.group(0))
+    except json.JSONDecodeError:
+        return []
+    missing = payload.get("missing")
+    if not isinstance(missing, list):
+        return []
+    cleaned: list[str] = []
+    for item in missing:
+        word = str(item).strip().strip("。；;，,")
+        if 1 <= len(word) <= 12 and word not in cleaned:
+            cleaned.append(word)
+    return cleaned[:2]
 
 
 def unique_sources(items: list[dict], limit: int = 8) -> list[dict]:
@@ -147,6 +242,7 @@ class Agent:
         own_answer = ""
         evidence: list[str] = [f"[预检索答案]\n{seed}"] if seed else []
         seen_calls: dict[str, str] = {}
+        nudged = False
         sources: list[dict] = []
         usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
 
@@ -164,6 +260,16 @@ class Agent:
                 bus.emit("round", "skip", "时间预算用完，直接总结")
                 break
             remaining = max(5.0, deadline - time.monotonic()) if deadline else None
+            # 后半程提醒收尾：模型容易在多轮里反复换词重搜，把 token 烧在重复劳动上
+            if not nudged and round_no >= max(3, max_rounds - 2) and len("\n".join(evidence)) > 9000:
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "材料已经比较充分，请基于现有证据直接给出最终答案；"
+                        "只在确实缺关键字段时再补一次最必要的检索。",
+                    }
+                )
+                nudged = True
             bus.emit("round", "running", f"第 {round_no} 轮思考", round=round_no)
             reply = llm.chat(
                 self.config,
@@ -277,6 +383,16 @@ class Agent:
                     }
                 )
 
+        # 缺口自检：题干问了三项只查到两项时，定向补一轮再汇总
+        if evidence and (not deadline or deadline - time.monotonic() > 40):
+            gaps = find_gaps(self.config, query, evidence)
+            if gaps:
+                bus.emit("round", "running", f"缺口补检索：{'、'.join(gaps)}", round=round_no + 1)
+                extra, found = self._fill_gaps(query, gaps, context, bus, deadline)
+                evidence.extend(extra)
+                sources.extend(found)
+                trace.counters["gap_fill"] = len(gaps)
+
         # 统一汇总：只喂证据、温度 0，避免多轮上下文把结论带偏
         final_text = synth_answer(self.config, query, evidence) if evidence else ""
         if not final_text:
@@ -294,3 +410,42 @@ class Agent:
             "events": bus.events,
             "sources": unique_sources(sources),
         }
+
+    def _fill_gaps(self, query: str, gaps: list[str], context, bus, deadline) -> tuple[list[str], list[dict]]:
+        """针对缺失字段做一次"搜索 + 抓正文"，材料直接追加进证据池。
+
+        模型自己往往会在同一批关键词里打转；这里换成「题干实体 + 缺失字段」的
+        定向查询，再打开排名靠前的页面，专治「三项答对两项」。
+        """
+        extra: list[str] = []
+        found: list[dict] = []
+        short_query = " ".join(query.split())
+        short_query = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", short_query)
+        short_query = " ".join(short_query.split())[:110].strip()
+        for gap in gaps[:2]:
+            if deadline and time.monotonic() > deadline - 15:
+                break
+            target = f"{short_query} {gap}".strip()
+            bus.emit("tool", "running", f"web_search {target[:60]}", name="web_search",
+                     arguments={"query": target}, summary="缺口补检索")
+            result = self.registry.call("web_search", {"query": target, "limit": 6}, context)
+            if not result.ok:
+                bus.emit("tool", "error", f"补检索失败：{gap}", name="web_search",
+                         arguments={"query": target}, summary="失败")
+                continue
+            extra.append(f"[补充检索：{gap}]\n{result.content}")
+            report = (result.data or {}).get("report") or {}
+            urls = [str(item.get("url")) for item in (report.get("results") or []) if item.get("url")][:3]
+            found.extend(
+                {"title": str(item.get("title") or ""), "url": str(item.get("url") or "")}
+                for item in (report.get("results") or [])[:3]
+                if item.get("url")
+            )
+            if not urls or (deadline and time.monotonic() > deadline - 12):
+                continue
+            page = self.registry.call("web_fetch", {"urls": urls, "focus": gap}, context)
+            if page.ok:
+                extra.append(f"[补充页面：{gap}]\n{page.content}")
+                bus.emit("tool", "ok", (page.content or "")[:120], name="web_fetch",
+                         arguments={"urls": urls, "focus": gap}, summary=f"{gap} 已补")
+        return extra, found

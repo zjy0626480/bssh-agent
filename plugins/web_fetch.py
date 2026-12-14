@@ -12,7 +12,7 @@ from . import fetch_impl
 NAME = "web_fetch"
 _SETTINGS: dict = {}
 # 单次抓取回填给模型的正文上限（字符）；原生正文仍完整保存在 data.page.text
-CONTENT_LIMIT = 2000
+CONTENT_LIMIT = 3000
 
 
 def setup(settings: dict) -> None:
@@ -32,17 +32,29 @@ def _handle(args: dict, ctx) -> ToolResult:
     max_chars = int(args.get("max_chars") or _SETTINGS.get("max_chars") or 3000)
     timeout = float(args.get("timeout") or _SETTINGS.get("timeout") or 18)
     tries = int(args.get("tries") or _SETTINGS.get("tries") or 3)
+    # 长文档（PDF 财报、公告）按关键词定位，避免关键那行被挤到窗口外
+    focus = str(args.get("focus") or "").strip()[:80]
     single = len(urls) == 1
 
     if single:
-        page = fetch_impl.fetch(urls[0], max_chars=max_chars, timeout=timeout)
+        page = fetch_impl.fetch(urls[0], max_chars=max_chars, timeout=timeout, focus=focus)
     else:
-        page = fetch_impl.fetch_best(urls, max_chars=max_chars, timeout=timeout, tries=tries)
+        page = fetch_impl.fetch_best(
+            urls, max_chars=max_chars, timeout=timeout, tries=tries, focus=focus
+        )
 
     if not page.get("ok"):
         return ToolResult(
             ok=False,
             error=page.get("error", "抓取失败"),
+            data={"page": page},
+        )
+    # 反爬拦截页（"Security Verification"、验证码壳）只有几十字，
+    # 当成功返回会污染证据，明确标成失败让模型换来源
+    if int(page.get("chars") or 0) < 150:
+        return ToolResult(
+            ok=False,
+            error=f"正文过少（{page.get('chars')} 字），页面可能被反爬拦截，请换来源",
             data={"page": page},
         )
     header = f"{page.get('title') or '(无标题)'} · {page.get('chars')} 字 · {page.get('quality')}"
@@ -55,7 +67,10 @@ def tools() -> list[ToolSpec]:
     return [
         ToolSpec(
             name="web_fetch",
-            description="抓取网页正文并按文本密度提取可读内容。给多个 URL 时会并行试抓、自动回退。",
+            description=(
+                "抓取网页正文并按文本密度提取可读内容，支持 HTML / JSON / PDF。"
+                "给多个 URL 时会并行试抓、自动回退；403 等反爬会自动换移动端 UA 与文本代理。"
+            ),
             parameters={
                 "type": "object",
                 "properties": {
@@ -64,6 +79,10 @@ def tools() -> list[ToolSpec]:
                         "type": "array",
                         "items": {"type": "string"},
                         "description": "多个候选地址，按顺序尝试",
+                    },
+                    "focus": {
+                        "type": "string",
+                        "description": "（可选）要定位的关键词，如「上市开支」。长 PDF/公告只返回命中段落的上下文",
                     },
                     "max_chars": {"type": "integer", "description": "正文字数上限，默认 3000"},
                 },

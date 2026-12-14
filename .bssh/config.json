@@ -11,8 +11,8 @@
     "timeout": 60
   },
   "agent": {
-    "max_rounds": 5,
-    "max_tool_calls": 8,
+    "max_rounds": 6,
+    "max_tool_calls": 10,
     "system_prompt": "",
     "tools": [
       "get_time",
