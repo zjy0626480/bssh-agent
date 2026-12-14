@@ -104,7 +104,8 @@ def extract_short_answer(text: str, limit: int = 120) -> str:
     # 判分只比实体和数值：来源链接、出处括号是噪声，还会把 120 字预算吃掉
     first = re.sub(r"[（(]\s*(?:来源|资料来源|数据来源|出处)\s*[:：][^)）]*[)）]", "", first)
     first = re.sub(r"https?://\S+", "", first)
-    first = re.sub(r"[（(]\s*[)）]", "", first)
+    # 去掉链接后留下的空括号，如「（见 、 ）」
+    first = re.sub(r"[（(]\s*(?:见|参见|详见)?\s*[、，,;；/\s]*[)）]", "", first)
     first = " ".join(first.split())
     if not first:
         return ""

@@ -115,6 +115,18 @@ def expand_queries(query: str) -> list[str]:
     if not original:
         return []
 
+    # 「最早/首次提出」类问题：曝光度高的人会挤满结果页，追加一条溯源查询
+    # （「… 提出者 是谁」），把首发报道和采访捞出来。
+    if any(word in original for word in ("最早提出", "首次提出", "最早由谁", "原创者", "出处是谁")):
+        core = original
+        for word in ("最早提出者", "最早提出", "首次提出", "是谁", "的学历", "什么学历", "出处"):
+            core = core.replace(word, " ")
+        core = _clean(core).strip("？?。.！!，, 、\"“”")[:40]
+        core = re.sub(r"[\"“”'']", " ", core)
+        core = _clean(core)
+        if len(core) >= 4:
+            return [original, _clean(f"{core} 提出者 是谁 原始出处")]
+
     base = original
     hint = ""
     for phrase in TIME_NOISE:
