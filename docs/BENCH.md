@@ -100,6 +100,31 @@ MiniMax（5,733,000 美元）、赵泠（21,477，括号注实时值）、学历
 结论：**检索质量 = 后端质量**。没有 Tavily/Google 级后端时，命中率靠 Bing 硬扛不可控，
 所以补一个高质量后端是当前唯一能稳定回到 5/5 的路径。
 
+### 后端选型：博查替换 Tavily
+
+候选都实测过，弃 Tavily 不是质量问题而是可达性问题：
+
+| 候选 | 可达性实测 | 结论 |
+|---|---|---|
+| Tavily 注册/登录 | `auth.tavily.com` → **403** `Sorry, you have been blocked` | 拿不到新 key |
+| Tavily 旧 key | 一律 **432** `exceeds your plan's set usage limit` | 额度已废 |
+| Tavily keyless（免注册新功能） | 本地与评测机同出口 IP，均 **429** `ip_rate_limit_exceeded` | 用不了 |
+| DuckDuckGo 四端点 | 解析到 `2001::/32` 伪地址，本地 exit 7 / 评测机 exit 28 | DNS 污染，TCP 通不了 |
+| Bing | `200` / 0.45s，但中文长查询退化为单字 | 只能兜底 |
+| 公共 SearXNG ×7 | 全部超时 | 不可用 |
+| **博查** | `api.bochaai.com` 返回业务级 400（说明网络通）；微信扫码注册，无被墙域名 | **采用** |
+
+采用博查的三条理由：中文网页为主索引（题库全是中文题）、¥0.036/次且免费额度 2000 次
+（1000 试用 + 口令「博查搜索」再 1000，对本项目等于零成本）、snippet 已提到最长 500 字原文。
+
+接入时的两个设计决定：
+
+- **snippet 优先于 summary**：summary 是二次概括，会把 `21,477` 抹成"两万多"；
+  snippet 是原文片段，快照值就在里面。summary 只在无 snippet 时兜底。
+- **博查只负责召回，正文照样自己抓**：`fetch_best`（含 PDF/移动 UA/代理回退）仍是取正文的主路径，
+  不让判分依赖第三方摘要是否保留精度。
+- 双域名回退 `api.bochaai.com` → `api.bocha.cn`；401/402/403/429/432 后本轮熔断，换 key 自动解除。
+
 ## 2026-12-14 迁移到 3072
 
 - 旧 Runner 提交被拒：`409 Runner 版本不匹配`；从 `/downloads/harness-bench-linux-amd64` 手动替换，

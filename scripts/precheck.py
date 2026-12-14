@@ -80,6 +80,29 @@ def credential_check(baseurl: str, key: str) -> None:
         check("凭证可用（余额/连通性）", False, f"{type(exc).__name__}: {exc}")
 
 
+def search_backend_check() -> None:
+    """确认检索后端真的能用：一次真实检索几十毫秒，比拿一次提交去发现"没 key"便宜得多。"""
+    import os
+
+    if str(ROOT) not in sys.path:
+        sys.path.insert(0, str(ROOT))
+    from plugins import search_impl
+
+    search_impl.load_env()
+    if not os.environ.get("BOCHA_API_KEY"):
+        check("检索后端可用（博查）", False, "未配置 BOCHA_API_KEY，会回落到 Bing")
+        return
+    started = time.time()
+    try:
+        items = search_impl._search_bocha("国际单位制 光速 精确值", 3, 25.0)
+        elapsed = round(time.time() - started, 1)
+        check("检索后端可用（博查）", bool(items), f"{len(items)} 条 / {elapsed}s")
+        if items:
+            print(f"      首条：{items[0]['title'][:36]} · snip {len(items[0]['snippet'])} 字")
+    except Exception as exc:  # noqa: BLE001
+        check("检索后端可用（博查）", False, f"{type(exc).__name__}: {exc}")
+
+
 def static_checks() -> None:
     for name in ("test_arch.py", "test_generalize.py", "test_synth_inputs.py"):
         proc = run([PY, str(ROOT / "tests" / name)], timeout=180)
@@ -183,13 +206,15 @@ def main() -> int:
 
     print("== 1. 凭证自检 ==")
     credential_check(args.baseurl, key)
-    print("\n== 2. 静态自检 ==")
+    print("\n== 2. 检索后端自检 ==")
+    search_backend_check()
+    print("\n== 3. 静态自检 ==")
     static_checks()
-    print("\n== 3. 协议自检（Runner 原样命令）==")
+    print("\n== 4. 协议自检（Runner 原样命令）==")
     for question in SMOKE_QUESTIONS[: max(1, args.count)]:
         print(f"-- {question}")
         protocol_check(args.baseurl, key, question)
-    print("\n== 4. 缺失凭证自检 ==")
+    print("\n== 5. 缺失凭证自检 ==")
     missing_key_check(args.baseurl)
 
     failed = [name for name, ok, _detail in results if not ok]

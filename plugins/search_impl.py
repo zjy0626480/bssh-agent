@@ -583,38 +583,77 @@ def _search_tavily(
     return items
 
 
-BOCHA_URL = "https://api.bochaai.com/v1/web-search"
+# 官方文档示例里两个域名都在用（api.bochaai.com / api.bocha.cn），互为备用
+BOCHA_URLS = (
+    "https://api.bochaai.com/v1/web-search",
+    "https://api.bocha.cn/v1/web-search",
+)
+
+# 博查按次计费，额度或鉴权一旦失效，本轮不再试：每多问一次都是白花的时间和钱
+_BOCHA_GATE = {"dead_until": 0.0, "reason": "", "key": ""}
+
+
+def _bocha_dead_reason(key: str = "") -> str:
+    # 换了 key（补了额度）就立刻重试，不被上一把 key 的失败挡住
+    if key and _BOCHA_GATE["key"] and key != _BOCHA_GATE["key"]:
+        _BOCHA_GATE.update({"dead_until": 0.0, "reason": ""})
+    _BOCHA_GATE["key"] = key or _BOCHA_GATE["key"]
+    if _BOCHA_GATE["dead_until"] > time.time():
+        return f"博查暂不可用（{_BOCHA_GATE['reason']}）"
+    return ""
+
+
+def _note_bocha_error(exc: Exception) -> None:
+    text = str(exc)
+    if any(code in text for code in (" 401 ", " 402 ", " 403 ", " 429 ", " 432 ", " 433 ")):
+        _BOCHA_GATE["dead_until"] = time.time() + 1800
+        _BOCHA_GATE["reason"] = "额度或鉴权失效"
 
 
 def _search_bocha(
     query: str, limit: int, timeout: float, fresh: bool = False
 ) -> list[dict]:
-    """博查（BochaAI）Web Search：面向 AI 的中文索引，返回正文摘要。
+    """博查（BochaAI）Web Search：面向 AI 的中文索引，国内可直连。
 
-    与 Tavily 同类，但域名在国内可直连，不受 Cloudflare 拦截影响。
-    需要 .env 里的 BOCHA_API_KEY。
+    它把 snippet 提到了最长 500 字原文，快照类问题的具体数值就在里面，
+    所以优先用 snippet；summary 是二次概括，会把 21,477 这种精度抹成"两万多"，
+    只在没有 snippet 时兜底。
     """
     load_env()
     api_key = os.environ.get("BOCHA_API_KEY")
     if not api_key:
         raise RuntimeError("未配置 BOCHA_API_KEY")
+    dead = _bocha_dead_reason(api_key)
+    if dead:
+        raise RuntimeError(dead)
     payload = {
         "query": query,
         "count": max(limit, 8),
         "page": 1,
-        "summary": True,  # 让服务端顺带给出正文摘要，省一次抓取
+        "summary": True,  # 顺带取摘要，作为 snippet 缺失时的兜底
         "freshness": "oneMonth" if fresh else "noLimit",
     }
-    response = requests.post(
-        BOCHA_URL,
-        json=payload,
-        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
-        timeout=(6, timeout),
-    )
-    response.raise_for_status()
-    body = response.json()
-    if body.get("code") not in (None, 200):
-        raise RuntimeError(f"博查返回错误：{body.get('message') or body.get('code')}")
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    body: dict | None = None
+    last_error = ""
+    for url in BOCHA_URLS:
+        try:
+            response = requests.post(url, json=payload, headers=headers, timeout=(6, timeout))
+            response.raise_for_status()
+            body = response.json()
+            break
+        except Exception as exc:  # noqa: BLE001
+            last_error = f"{type(exc).__name__}: {exc}"
+            _note_bocha_error(exc)
+            if _bocha_dead_reason(api_key):
+                raise RuntimeError(last_error) from exc
+    if body is None:
+        raise RuntimeError(f"博查请求失败：{last_error}")
+
+    code = body.get("code")
+    if code not in (None, 200):
+        # 不同网关版本分别用 msg / message，两个都认
+        raise RuntimeError(f"博查返回错误：{body.get('msg') or body.get('message') or code}")
 
     pages = ((body.get("data") or {}).get("webPages") or {}).get("value") or []
     items: list[dict] = []
@@ -622,12 +661,14 @@ def _search_bocha(
         url = row.get("url") or ""
         if not url:
             continue
-        text = row.get("summary") or row.get("snippet") or ""
+        snippet = _clean(row.get("snippet") or "")
+        summary = _clean(row.get("summary") or "")
+        text = snippet or summary
         items.append(
             {
                 "title": _clean(row.get("name") or ""),
                 "url": url,
-                "snippet": _clean(text)[:600],
+                "snippet": text[:500],
                 "date": (row.get("datePublished") or "")[:10],
             }
         )
