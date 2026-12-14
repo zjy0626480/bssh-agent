@@ -43,7 +43,7 @@ BING_CN_URL = "https://cn.bing.com/search"
 BING_GLOBAL_URL = "https://www.bing.com/search"
 DDG_URL = "https://html.duckduckgo.com/html/"
 
-DEFAULT_BACKENDS = "bing,bing-global,tavily"
+DEFAULT_BACKENDS = "bocha,tavily,bing,bing-global"
 
 # 字典/字词类站点：只用来识别「引擎把长查询拆成单字」这种退化，不参与排序权重。
 DICT_HOSTS = ("zdic.net", "hanyuguoxue.com", "guoxuedashi.net", "zdic.com", "cidianwang.com")
@@ -583,16 +583,70 @@ def _search_tavily(
     return items
 
 
+BOCHA_URL = "https://api.bochaai.com/v1/web-search"
+
+
+def _search_bocha(
+    query: str, limit: int, timeout: float, fresh: bool = False
+) -> list[dict]:
+    """博查（BochaAI）Web Search：面向 AI 的中文索引，返回正文摘要。
+
+    与 Tavily 同类，但域名在国内可直连，不受 Cloudflare 拦截影响。
+    需要 .env 里的 BOCHA_API_KEY。
+    """
+    load_env()
+    api_key = os.environ.get("BOCHA_API_KEY")
+    if not api_key:
+        raise RuntimeError("未配置 BOCHA_API_KEY")
+    payload = {
+        "query": query,
+        "count": max(limit, 8),
+        "page": 1,
+        "summary": True,  # 让服务端顺带给出正文摘要，省一次抓取
+        "freshness": "oneMonth" if fresh else "noLimit",
+    }
+    response = requests.post(
+        BOCHA_URL,
+        json=payload,
+        headers={"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"},
+        timeout=(6, timeout),
+    )
+    response.raise_for_status()
+    body = response.json()
+    if body.get("code") not in (None, 200):
+        raise RuntimeError(f"博查返回错误：{body.get('message') or body.get('code')}")
+
+    pages = ((body.get("data") or {}).get("webPages") or {}).get("value") or []
+    items: list[dict] = []
+    for row in pages[:limit]:
+        url = row.get("url") or ""
+        if not url:
+            continue
+        text = row.get("summary") or row.get("snippet") or ""
+        items.append(
+            {
+                "title": _clean(row.get("name") or ""),
+                "url": url,
+                "snippet": _clean(text)[:600],
+                "date": (row.get("datePublished") or "")[:10],
+            }
+        )
+    if not items:
+        raise RuntimeError("博查没有返回结果")
+    return items
+
+
 BACKENDS = {
     "bing": _search_bing,
     "bing-global": _search_bing_global,
     "duckduckgo": _search_duckduckgo,
     "tavily": _search_tavily,
+    "bocha": _search_bocha,
 }
 
 # 查询扩展变体交给所有后端跑：Tavily 对自然语言问句和关键词串的召回不同，
 # 两个变体并行发出只多几百毫秒，覆盖度提升明显。
-MULTI_QUERY_BACKENDS = {"bing", "bing-global", "duckduckgo", "tavily"}
+MULTI_QUERY_BACKENDS = {"bing", "bing-global", "duckduckgo", "tavily", "bocha"}
 
 
 def normalise_backends(value) -> list[str]:
@@ -880,12 +934,14 @@ BACKEND_FAMILY = {
     "bing-global": "bing",
     "duckduckgo": "duckduckgo",
     "tavily": "tavily",
+    "bocha": "bocha",
 }
 
 FAMILY_WEIGHTS = {
     "bing": 1.0,
     "duckduckgo": 1.0,
     "tavily": 1.15,  # Tavily 已经做过正文抽取，通常质量更稳
+    "bocha": 1.15,   # 博查同样返回正文摘要，中文召回稳
 }
 
 FAMILY_WEIGHTS_FALLBACK = 1.0

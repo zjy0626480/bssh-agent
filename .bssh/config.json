@@ -41,9 +41,10 @@
     },
     "web_search": {
       "backends": [
+        "bocha",
+        "tavily",
         "bing",
-        "bing-global",
-        "tavily"
+        "bing-global"
       ],
       "limit": 5,
       "timeout": 12,
