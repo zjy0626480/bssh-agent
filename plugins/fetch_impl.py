@@ -166,12 +166,44 @@ def _pick_container(tree):
     return best
 
 
+def _flatten_tables(tree) -> None:
+    """把表格按行拍平成「单元格 | 单元格」的文本块。
+
+    财报、名录、赛程这类页面，关键数字全在表格里。直接 text_content() 会把
+    所有单元格粘成一串，行与行、列与列的关系丢失，模型读不出「字段 → 数值」的对应，
+    于是答成别的数字。这里先按行序列化，再删掉原表格节点。
+    """
+    for table in list(tree.xpath("//table")):
+        try:
+            rows: list[str] = []
+            for tr in table.xpath(".//tr"):
+                cells = [
+                    " ".join(cell.text_content().split())
+                    for cell in tr.xpath("./th|./td")
+                ]
+                cells = [cell for cell in cells if cell]
+                if len(cells) >= 2:
+                    rows.append(" | ".join(cells))
+            if len(rows) < 2:
+                continue
+            block = LH.Element("p")
+            block.text = "\n".join(rows)
+            table.addprevious(block)
+            parent = table.getparent()
+            if parent is not None:
+                parent.remove(table)
+        except Exception:  # 畸形表格跳过即可，不能因为一个表格让整页抓取失败
+            continue
+
+
 def _extract_html(text: str) -> tuple[str, str]:
     tree = LH.fromstring(text)
     title = ""
     titles = tree.xpath("//title/text()")
     if titles:
         title = " ".join(titles[0].split())
+
+    _flatten_tables(tree)
 
     for node in tree.xpath("//" + "|//".join(DROP_TAGS)):
         parent = node.getparent()
@@ -221,7 +253,7 @@ def _focus_window(text: str, focus: str, max_chars: int) -> str:
     if not keys or not text:
         return text[:max_chars]
     haystack = _to_simplified(text)
-    # 整词没命中时逐级缩短（「上市开支」→「上市」），避免简繁/用词差异导致定位失效
+    # 整词没命中时逐级缩短关键词，避免简繁/用词差异导致定位失效
     attempts: list[str] = []
     for key in keys[:6]:
         plain = _to_simplified(key)
@@ -259,7 +291,7 @@ def _focus_window(text: str, focus: str, max_chars: int) -> str:
 def _pdf_text(raw: bytes, focus: str = "", max_chars: int = 6000) -> tuple[str, str]:
     """用 pdftotext 抽 PDF 文本。
 
-    财报、政府公告、BIPM 决议基本都是 PDF，之前直接按"不支持的内容类型"拒掉，
+    财报、政府公告、标准与决议文本基本都是 PDF，之前直接按"不支持的内容类型"拒掉，
     等于把最权威的一手材料挡在门外。系统自带 poppler 时走本地解析，零依赖。
     """
     if not shutil.which("pdftotext"):
@@ -289,21 +321,57 @@ def _pdf_text(raw: bytes, focus: str = "", max_chars: int = 6000) -> tuple[str, 
     return text, _focus_window(text, focus, max_chars)
 
 
+# ---------------------------------------------------------------- 本轮熔断
+# 一个进程通常只处理一道题。同一域名连续打不开（DNS 不可达、403、超时）时，
+# 再试只是把时间预算烧在同一个坑里；代理服务本身不可达时同理。
+# 这些状态按进程存活，不跨题复用，也不写盘。
+_HOST_FAILS: dict[str, dict] = {}
+HOST_FAIL_LIMIT = 2
+HOST_FAIL_TTL = 180.0
+
+_PROXY_STATE = {"fails": 0, "ts": 0.0}
+PROXY_FAIL_LIMIT = 2
+
+
+def _host_state(host: str) -> dict | None:
+    state = _HOST_FAILS.get(host)
+    if not state:
+        return None
+    if time.time() - state.get("ts", 0) > HOST_FAIL_TTL:
+        _HOST_FAILS.pop(host, None)
+        return None
+    return state
+
+
+def _note_host_fail(host: str, reason: str, hard: bool = False) -> None:
+    """记一次域名失败。hard=True 表示连接层不可达，一次即熔断。"""
+    state = _HOST_FAILS.setdefault(host, {"count": 0, "ts": 0.0, "reason": ""})
+    state["count"] += HOST_FAIL_LIMIT if hard else 1
+    state["ts"] = time.time()
+    state["reason"] = reason[:60]
+
+
 def _proxy_text(url: str, timeout: float = 15.0) -> dict | None:
     """最后一道兜底：让公开的文本提取代理去读被反爬挡住的页面。
 
     只对站点的公开页面做一次额外尝试，拿到的同样是页面原文，
     与搜索引擎摘要一样属于"第三方抓取"，不涉及模型调用。
+    代理自身不可达时熔断，避免每次抓取都白等一个连接超时。
     """
+    if _PROXY_STATE["fails"] >= PROXY_FAIL_LIMIT:
+        return None
     try:
         response = requests.get(
             f"https://r.jina.ai/{url}",
             headers={"User-Agent": USER_AGENT, "Accept": "text/plain"},
-            timeout=(6, timeout),
+            timeout=(4, timeout),
         )
         response.raise_for_status()
         text = _clean_lines(_collapse(response.text))
     except requests.RequestException:
+        # 连接层失败说明代理本身够不着，连续两次就整轮不再尝试
+        _PROXY_STATE["fails"] += 1
+        _PROXY_STATE["ts"] = time.time()
         return None
     if len(text) < 200:
         return None
@@ -322,23 +390,77 @@ def _proxy_text(url: str, timeout: float = 15.0) -> dict | None:
     }
 
 
-def _json_fallback(url: str, timeout: float):
-    """反爬站点回退：页面被 403 挡掉时，改调它自己的公开 JSON 接口。
+# ---------------------------------------------------------------- 站点适配表
+# JS 渲染 / 强反爬的站点，正文抓下来只有骨架或直接 403，改走它自己的公开 JSON 接口。
+#
+# 这是「能力表」而不是「题目表」：只描述"哪类页面该换哪个数据通道"，
+# 与具体题干无关；新增站点加一条数据即可，判断逻辑不需要改。
+# 未登记的站点走通用兜底：移动端 UA → 文本代理 → 正文/PDF 抽取。
+SITE_ADAPTERS: tuple[dict, ...] = (
+    {
+        "host": "zhihu.com",
+        "path_prefix": "/people/",
+        "token_re": r"^/people/([^/?#]+)",
+        "api": "https://www.zhihu.com/api/v4/members/{token}",
+        "query": "include=answer_count,articles_count,follower_count,voteup_count",
+        "label": "个人主页",
+    },
+    {
+        "host": "zhihu.com",
+        "path_prefix": "/question/",
+        "token_re": r"^/question/(\d+)",
+        "api": "https://www.zhihu.com/api/v4/questions/{token}",
+        "query": "include=answer_count,follower_count,visit_count",
+        "label": "问题页",
+    },
+    {
+        "host": "zhihu.com",
+        "path_prefix": "/answer/",
+        "token_re": r"^/answer/(\d+)",
+        "api": "https://www.zhihu.com/api/v4/answers/{token}",
+        "query": "include=voteup_count,comment_count,thanks_count",
+        "label": "回答页",
+    },
+)
 
-    目前覆盖知乎个人主页（页面必 403，api/v4/members 公开可读）。
+# 只对移动端 UA 放行的站点（桌面 UA 直接 403）。同样是域名级规则，与题目无关。
+MOBILE_UA_HOSTS = ("zhihu.com", "weibo.com", "xiaohongshu.com", "douban.com", "tieba.baidu.com")
+
+# 正文短于这个长度时，认为抓到的是 JS 骨架而非正文，值得走一次接口兜底
+SKELETON_CHARS = 1500
+
+
+def _match_adapter(url: str) -> tuple[dict | None, str]:
+    """按站点适配表把页面 URL 映射到该站的公开 JSON 接口。"""
+    parsed = urlparse(url or "")
+    host = (parsed.netloc or "").lower()
+    path = parsed.path or "/"
+    for spec in SITE_ADAPTERS:
+        if not host.endswith(spec["host"]):
+            continue
+        if not path.startswith(spec["path_prefix"]):
+            continue
+        found = re.search(spec["token_re"], path)
+        if not found:
+            continue
+        target = spec["api"].format(token=found.group(1))
+        if spec.get("query"):
+            target = f"{target}?{spec['query']}"
+        return spec, target
+    return None, ""
+
+
+def _wants_mobile_ua(url: str) -> bool:
+    host = (urlparse(url or "").netloc or "").lower()
+    return any(host == item or host.endswith("." + item) for item in MOBILE_UA_HOSTS)
+
+
+def _json_fallback(url: str, timeout: float):
+    """反爬/JS 渲染站点的通用回退：改调该站公开 JSON 接口。
+
     只换数据通道，不做任何答案加工。
     """
-    parsed = urlparse(url)
-    host = parsed.netloc.lower()
-    path = parsed.path
-    target = ""
-    if host.endswith("zhihu.com") and path.startswith("/people/"):
-        parts = [part for part in path.split("/") if part]
-        if len(parts) >= 2:
-            target = (
-                "https://www.zhihu.com/api/v4/members/"
-                f"{parts[1]}?include=answer_count,articles_count,follower_count"
-            )
+    _spec, target = _match_adapter(url)
     if not target:
         return None
     try:
@@ -357,7 +479,7 @@ def _flatten_json(data, prefix: str = "", depth: int = 0) -> list[str]:
     """把 JSON 压成 key: value 的清单。
 
     接口返回的字段顺序经常把关键数字埋在里面，缩进打印后又占满上下文；
-    只保留标量字段、按层展开，让"回答数 / 编号 / 日期"这类值一眼可见。
+    只保留标量字段、按层展开，让编号、日期、金额这类值一眼可见。
     """
     lines: list[str] = []
     if depth > 2:
@@ -394,8 +516,23 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
 
     max_chars = max(500, min(int(max_chars or 4000), 20000))
     started = time.perf_counter()
-    # 知乎这类站点只对移动端 UA 放行（桌面 UA 必 403），按域名切换
-    agent_ua = ANTI_BOT_UA if parsed.netloc.lower().endswith("zhihu.com") else USER_AGENT
+    host = (parsed.netloc or "").lower()
+    # 同一域名本轮已连续失败：直接回一条可执行的提示，让模型换来源，
+    # 而不是把时间预算反复耗在同一个打不开的站点上。
+    state = _host_state(host)
+    if state and state["count"] >= HOST_FAIL_LIMIT:
+        return {
+            "ok": False,
+            "url": url,
+            "error": (
+                f"{host} 本轮已连续 {state['count']} 次打不开（{state['reason']}）。"
+                "不要再抓这个域名，换一个来源继续核对。"
+            ),
+            "dead_host": True,
+            "elapsed_ms": 0,
+        }
+    # 部分站点只对移动端 UA 放行（桌面 UA 必 403），按域名级规则切换
+    agent_ua = ANTI_BOT_UA if _wants_mobile_ua(url) else USER_AGENT
 
     def _get(ua: str):
         response = requests.get(
@@ -405,7 +542,7 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
                 "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
                 "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
             },
-            timeout=(6, timeout),
+            timeout=(4, timeout),
             stream=True,
             allow_redirects=True,
         )
@@ -414,21 +551,25 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
 
     response = None
     error_text = ""
+    hard_fail = False
     try:
         response = _get(agent_ua)
     except requests.RequestException as exc:
         status = getattr(getattr(exc, "response", None), "status_code", 0) or 0
         error_text = f"{type(exc).__name__}: {exc}"
+        # 连接层失败（DNS 解析不了、端口不通）在本机是持续性的，一次就够判定
+        hard_fail = isinstance(exc, requests.ConnectionError)
         # 只有"被挡住"才值得换身份重试；404 再试也是白花时间
         if status in (401, 403, 429) and agent_ua != ANTI_BOT_UA:
             try:
                 response = _get(ANTI_BOT_UA)
             except requests.RequestException as second:
                 error_text = f"{type(second).__name__}: {second}"
+                hard_fail = hard_fail or isinstance(second, requests.ConnectionError)
         if response is None:
             response = _json_fallback(url, timeout)
         if response is None:
-            # 站点级反爬（UNESCO、百科、政务站常见）：交给文本代理读一次
+            # 站点级反爬（政务站、百科、强反爬站点常见）：交给文本代理读一次
             proxied = _proxy_text(url, timeout)
             if proxied is not None:
                 focused = _focus_window(proxied["text"], focus, max(max_chars, 6000))
@@ -436,13 +577,15 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
                 proxied["text"] = focused[:max_chars]
                 proxied["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
                 return proxied
+            _note_host_fail(host, error_text, hard=hard_fail)
             return {
                 "ok": False,
                 "url": url,
-                "error": error_text,
+                "error": f"{error_text}（换一个来源继续核对，不要重复该域名）",
                 "elapsed_ms": int((time.perf_counter() - started) * 1000),
             }
 
+    _HOST_FAILS.pop(host, None)  # 这次能读通，清掉该域名的失败计数
     content_type = (response.headers.get("Content-Type") or "").lower()
     is_pdf = (
         "application/pdf" in content_type
@@ -526,22 +669,21 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
 
     text = _clean_lines(_collapse(text))
 
-    # 知乎个人主页是 JS 渲染，抓下来只有骨架；改取该用户的公开资料接口补上计数
-    if (
-        parsed.netloc.lower().endswith("zhihu.com")
-        and parsed.path.startswith("/people/")
-        and len(text) < 1500
-    ):
-        extra = _json_fallback(url, timeout)
-        if extra is not None:
-            try:
-                payload = json.loads(_decode(extra.content, extra.encoding))
-                flat = _flatten_json(payload)
-                if flat:
-                    text = "（个人主页为 JS 渲染，以下取自该用户公开资料接口）\n" + "\n".join(flat)
-                    title = payload.get("name") or title
-            except Exception:
-                pass
+    # 页面正文过短 = 抓到的是 JS 骨架而非内容；若该站点在适配表里，改取其公开 JSON 接口
+    if len(text) < SKELETON_CHARS:
+        spec, _api = _match_adapter(url)
+        if spec:
+            extra = _json_fallback(url, timeout)
+            if extra is not None:
+                try:
+                    payload = json.loads(_decode(extra.content, extra.encoding))
+                    flat = _flatten_json(payload)
+                    if flat:
+                        label = spec.get("label") or "该页面"
+                        text = f"（{label}为 JS 渲染，以下取自公开 JSON 接口）\n" + "\n".join(flat)
+                        title = payload.get("name") or title
+                except Exception:
+                    pass
 
     total_chars = len(text)
     paragraphs = text.count("\n") + 1 if text else 0

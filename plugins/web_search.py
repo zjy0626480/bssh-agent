@@ -45,11 +45,17 @@ def _handle(args: dict, ctx) -> ToolResult:
 
     lines = [f"共 {len(report['results'])} 条（{search_impl.describe_backends(report)}）"]
     for index, item in enumerate(report["results"], 1):
+        marks = []
+        if item.get("official"):
+            marks.append("官方")
+        if item.get("date"):
+            marks.append(item["date"])
+        tag = f"〔{'·'.join(marks)}〕" if marks else ""
         lines.append(
-            f"{index}. {item['title']} [{'/'.join(item.get('sources', []))}]\n"
-            f"   {item['url']}\n   {' '.join((item.get('snippet') or '').split())[:130]}"
+            f"{index}. {tag}{item['title']} [{'/'.join(item.get('sources', []))}]\n"
+            f"   {item['url']}\n   {' '.join((item.get('snippet') or '').split())[:260]}"
         )
-    return ToolResult(ok=True, content="\n".join(lines)[:1400], data={"report": report})
+    return ToolResult(ok=True, content="\n".join(lines)[:2200], data={"report": report})
 
 
 def tools() -> list[ToolSpec]:

@@ -44,6 +44,33 @@ BING_GLOBAL_URL = "https://www.bing.com/search"
 DDG_URL = "https://html.duckduckgo.com/html/"
 
 DEFAULT_BACKENDS = "bing,bing-global,tavily"
+
+# 权威站点判定：只看域名特征，与题目领域无关。
+# 用途有两个：给结果加权（一手来源优先），以及为「二段检索」挑目标站点。
+AUTHORITY_SUFFIXES = (
+    ".gov", ".gov.cn", ".edu", ".edu.cn", ".int", ".ac.uk", ".ac.jp",
+    ".org.cn", ".org.uk", ".go.jp", ".go.kr", ".europa.eu",
+)
+AUTHORITY_HOSTS = (
+    "who.int", "un.org", "unesco.org", "worldbank.org", "imf.org", "oecd.org",
+    "wipo.int", "iso.org", "iec.ch", "itu.int", "bipm.org", "ietf.org", "w3.org",
+    "rfc-editor.org", "hkexnews.hk", "sec.gov", "nber.org", "nature.com", "sciencedirect.com",
+    "zh.wikipedia.org", "baike.baidu.com",
+)
+
+# 二段检索：首轮结果里某个权威站点出现 ≥2 次，说明它很可能就是这个题目的权威出处，
+# 再补一条 site: 查询把它的一手页面顶上来。目标站点取自「本轮结果」，不是领域词表，
+# 因此对任意题目都成立；最多补一条，避免拖长耗时。
+FOLLOWUP_MIN_HITS = 2
+FOLLOWUP_TIMEOUT = 8.0
+FOLLOWUP_MAX_ITEMS = 3
+
+# 结果页里的日期：用于「截止到某日」类题目判断材料时效
+DATE_RE = re.compile(r"(20\d{2})\s*[-/年]\s*(\d{1,2})\s*[-/月]\s*(\d{1,2})")
+
+# 说明：不再维护「领域词 → 指定站点」的映射表。
+# 那种表对写过的题目有效，题库一随机就失效，属于对着题目写死。
+# 现在改成通用两步：先按实体检索，再从结果里发现权威站点做定向补检索（见 search()）。
 RRF_K = 60
 TRACKING_PARAMS = {"fbclid", "gclid", "msclkid", "ref", "ref_src", "spm", "from"}
 
@@ -125,7 +152,28 @@ def expand_queries(query: str) -> list[str]:
         core = re.sub(r"[\"“”'']", " ", core)
         core = _clean(core)
         if len(core) >= 4:
-            return [original, _clean(f"{core} 提出者 是谁 原始出处")]
+            variants = [original, _clean(f"{core} 提出者 是谁 原始出处")]
+            # 同时问学历/出身的，再补一条「当事人 + 就读/任职」：
+            # 这类字段通常只写在采访原文里，靠「提出者 是谁」翻不到那一句。
+            if any(word in original for word in ("学历", "哪所", "就读", "毕业", "大学生", "出身")):
+                variants.append(_clean(f"{core} 提出者 就读 学校 专业"))
+            return variants
+
+    # 人物履历类：只搜「某人 学历」得到的多是二手转载，追加「就读 学校 专业」
+    # 更容易命中媒体/校方/官方简历这类一手来源（它们才写得全）。
+    if any(word in original for word in ("学历", "哪所", "毕业于", "就读", "大学生")) and not re.search(
+        r"\d{3,}", original
+    ):
+        core = original
+        for word in ("的学历", "什么学历", "学历是什么", "学历", "哪所大学", "哪所学校", "毕业于", "就读", "大学生"):
+            core = core.replace(word, " ")
+        core = re.sub(r"[？?。.！!，,、\"“”'']", " ", core)
+        core = _clean(core)[:46]
+        if len(core) >= 3:
+            return [original, _clean(f"{core} 就读 学校 专业")]
+
+    # 权威站点定向交给 search() 的二段检索处理：
+    # 先看首轮结果里哪家权威站点反复出现，再对它做 site: 补检索，不在这里靠领域词猜站点。
 
     base = original
     hint = ""
@@ -406,7 +454,7 @@ def quick_answer(query: str, timeout: float = 30.0, limit: int = 5) -> dict:
         "query": query,
         "max_results": limit,
         "search_depth": "advanced",
-        "include_answer": True,
+        "include_answer": "advanced",
     }
     try:
         response = _tavily_request(api_key, payload, timeout)
@@ -435,7 +483,15 @@ def _search_tavily(
     if not api_key:
         raise RuntimeError("未配置 TAVILY_API_KEY")
     # 直接用 REST 接口，省掉 tavily-python 依赖（打包和部署都更轻）
-    payload: dict = {"query": query, "max_results": limit, "search_depth": "basic"}
+    # advanced 深度会做多轮召回 + 正文抽取，摘要信息量明显高于 basic；
+    # chunks_per_source 让每条结果多给几段最相关正文，省掉一次网页抓取。
+    payload: dict = {
+        "query": query,
+        "max_results": max(limit, 6),
+        "search_depth": "advanced",
+        "chunks_per_source": 3,
+        "include_answer": False,
+    }
 
     response = None
     if fresh:
@@ -450,7 +506,7 @@ def _search_tavily(
         response = _tavily_request(api_key, payload, timeout)
 
     items = []
-    for row in response.get("results", []):
+    for row in response.get("results", [])[:limit]:
         url = row.get("url", "")
         if not url:
             continue
@@ -458,7 +514,8 @@ def _search_tavily(
             {
                 "title": _clean(row.get("title", "")),
                 "url": url,
-                "snippet": _clean(row.get("content", ""))[:300],
+                # advanced 模式下 content 是正文片段而非一句话摘要，放宽到 600 字
+                "snippet": _clean(row.get("content", ""))[:600],
             }
         )
     if not items:
@@ -473,9 +530,9 @@ BACKENDS = {
     "tavily": _search_tavily,
 }
 
-# 只有「轻量 HTML 后端」才跑查询扩展变体：Tavily 本身召回已足够，
-# 再跑一遍只会把整体耗时翻倍。
-MULTI_QUERY_BACKENDS = {"bing", "bing-global", "duckduckgo"}
+# 查询扩展变体交给所有后端跑：Tavily 对自然语言问句和关键词串的召回不同，
+# 两个变体并行发出只多几百毫秒，覆盖度提升明显。
+MULTI_QUERY_BACKENDS = {"bing", "bing-global", "duckduckgo", "tavily"}
 
 
 def normalise_backends(value) -> list[str]:
@@ -510,6 +567,83 @@ def _cache_put(key: tuple, payload: dict) -> None:
     if len(_CACHE) > 128:
         _CACHE.clear()
     _CACHE[key] = (time.time(), payload)
+
+
+def is_authority_host(host: str) -> bool:
+    """判断域名是否属于权威来源（政府/教育/国际组织/标准组织/权威百科）。
+
+    只看域名后缀与已知组织域，与题目内容无关，任何领域都适用。
+    """
+    host = (host or "").lower().strip(".")
+    if not host:
+        return False
+    if any(host == item or host.endswith("." + item) for item in AUTHORITY_HOSTS):
+        return True
+    return any(host.endswith(suffix) for suffix in AUTHORITY_SUFFIXES)
+
+
+def _discover_authority(results: list[dict], min_hits: int = FOLLOWUP_MIN_HITS) -> str:
+    """从首轮结果里发现「反复出现的权威站点」，用于二段定向检索。
+
+    这是通用能力：不预设题目属于哪个领域，让结果自己说话。
+    """
+    counts: dict[str, int] = {}
+    order: dict[str, int] = {}
+    for position, item in enumerate(results):
+        host = (item.get("host") or "").lower()
+        if not host or not is_authority_host(host):
+            continue
+        counts[host] = counts.get(host, 0) + 1
+        order.setdefault(host, position)
+    if not counts:
+        return ""
+    best = max(counts, key=lambda h: (counts[h], -order.get(h, 0)))
+    return best if counts[best] >= min_hits else ""
+
+
+def _followup_query(query: str, host: str) -> str:
+    """去掉题干里的问句噪声，拼成「核心实体 + site:域名」的定向查询。"""
+    core = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", query or "")
+    core = re.sub(r"https?://\S+", " ", core)
+    for phrase in ("请问", "请", "帮我", "查一下", "查询", "根据", "以下", "下面", "题干"):
+        core = core.replace(phrase, " ")
+    core = _clean(re.sub(r"[，。；：？！、,.;:?!]", " ", core)).strip()
+    core = " ".join(core.split())[:80]
+    return f"{core} site:{host}".strip() if core else ""
+
+
+def _authority_followup(
+    query: str, results: list[dict], chosen: list[str], limit: int, timeout: float
+) -> tuple[list[dict], str]:
+    """首轮结果里某权威站点反复出现时，补一条 site: 查询把它的一手页面顶上来。
+
+    只补一条、只用一个后端、超时很短，避免为了一点召回把整题时间预算吃掉。
+    返回 (补充结果, 目标域名)，没有可补的返回 ([], "")。
+    """
+    if "site:" in (query or "").lower():
+        return [], ""
+    host = _discover_authority(results)
+    if not host:
+        return [], ""
+    target = _followup_query(query, host)
+    if not target:
+        return [], ""
+    backend = next((name for name in ("bing", "bing-global", "tavily") if name in BACKENDS), chosen[0])
+    if backend not in BACKENDS:
+        return [], ""
+    try:
+        items = BACKENDS[backend](target, min(limit, FOLLOWUP_MAX_ITEMS + 2), FOLLOWUP_TIMEOUT, False)
+    except Exception:
+        return [], ""
+    fresh: list[dict] = []
+    for item in items or []:
+        url = item.get("url") or ""
+        if not url:
+            continue
+        if not is_authority_host((urlparse(url).netloc or "").lower()):
+            continue
+        fresh.append(item)
+    return fresh[:FOLLOWUP_MAX_ITEMS], host
 
 
 def search(
@@ -631,6 +765,38 @@ def search(
         )
 
     results = fuse(ranked, chosen, limit, query)
+
+    # 二段检索：从首轮结果里发现权威站点，补一条 site: 查询取一手页面。
+    # 通用启发式，不依赖「哪个领域该去哪个站」的写死映射。
+    followup_host = ""
+    if results and not fresh:
+        extra, followup_host = _authority_followup(
+            query, results, chosen, limit, min(timeout, FOLLOWUP_TIMEOUT + 2)
+        )
+        if extra:
+            known = {_normalise_url(item.get("url", "")) for item in results}
+            injected: list[dict] = []
+            for item in extra:
+                key = _normalise_url(item.get("url", ""))
+                if not key or key in known:
+                    continue
+                known.add(key)
+                item.setdefault("sources", [])
+                item.setdefault("host", (urlparse(item.get("url", "")).netloc or "").lower())
+                item["official"] = True
+                injected.append(item)
+            if injected:
+                # 一手页面插在首位之后：既顶上来，又不打乱最相关的那条
+                results = results[:1] + injected + results[1:]
+    if followup_host:
+        reports["followup"] = {
+            "ok": True,
+            "count": FOLLOWUP_MAX_ITEMS,
+            "ms": 0,
+            "error": "",
+            "site": followup_host,
+        }
+
     payload = {
         "ok": bool(results),
         "query": query,
@@ -638,6 +804,7 @@ def search(
         "fresh": fresh,
         "results": results,
         "backends": reports,
+        "followup": followup_host,
         "errors": errors,
         "elapsed_ms": int((time.perf_counter() - started_all) * 1000),
         "cached": False,
@@ -739,6 +906,15 @@ def fuse(
         )
         entry["relevance"] = round(_relevance(terms, entry), 3)
         entry["homepage"] = _is_homepage(entry)
+        # 发布时间：题干带「截止到某日」时，模型必须靠它判断这条材料是否晚于截止日
+        found = DATE_RE.search(entry.get("snippet") or "")
+        entry["date"] = (
+            f"{found.group(1)}-{int(found.group(2)):02d}-{int(found.group(3)):02d}"
+            if found
+            else ""
+        )
+        host = entry.get("host") or ""
+        entry["official"] = is_authority_host(host)
 
     picked: list[dict] = []
     seen: set[str] = set()

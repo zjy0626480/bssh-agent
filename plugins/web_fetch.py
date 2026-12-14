@@ -82,7 +82,7 @@ def tools() -> list[ToolSpec]:
                     },
                     "focus": {
                         "type": "string",
-                        "description": "（可选）要定位的关键词，如「上市开支」。长 PDF/公告只返回命中段落的上下文",
+                        "description": "（可选）要定位的关键词，填题干里的字段词（金额、编号、日期等）。长 PDF/公告只返回命中段落的上下文",
                     },
                     "max_chars": {"type": "integer", "description": "正文字数上限，默认 3000"},
                 },

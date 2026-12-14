@@ -189,7 +189,7 @@ def _seed_answer(config: dict, question: str) -> str:
 
 
 def _normalize_units(query: str, text: str) -> str:
-    """题干问「多少美元」而答案写「5,733 千美元」时，补上换算后的全值。
+    """题干问基础单位、答案却用「千/万 + 单位」时，补上换算后的全值。
 
     判分只认一句结论，单位不换算就等于答了个数量级错误。
     只在题干明确出现币种时动手，避免误改无单位要求的题目。
@@ -211,7 +211,7 @@ def _normalize_units(query: str, text: str) -> str:
             value = float(match.group(1).replace(",", "")) * scale[match.group(2)]
         except (ValueError, KeyError):
             return match.group(0)
-        # 模型自己已经换算过（前面或后面写了 5,733,000 美元）就不再重复标注
+        # 模型自己已经换算过（前面或后面写了完整数字）就不再重复标注
         window = text[max(0, match.start() - 80) : match.end() + 80].replace(" ", "")
         if f"{value:,.0f}" in window:
             return match.group(0)
@@ -247,6 +247,12 @@ def run_agent(
         query, images=images, on_event=on_event, deadline_s=deadline_s, seed=seed
     )
     text = (raw.get("answer") or "").strip()
+    degraded = False
+    # 模型网关不可用时不空手而归：预检索（第三方搜索服务）已经拿到一份答案，
+    # 直接用它兜底，避免整题交白卷。不额外发起任何模型调用。
+    if not text and seed:
+        text = seed.strip()
+        degraded = True
     text = _normalize_units(query, text)
     trace = raw.get("trace") or {}
     return {
@@ -261,6 +267,7 @@ def run_agent(
             "error": raw.get("error", ""),
         },
         "short_answer": extract_short_answer(text),
+        "degraded": degraded,
         "sources": raw.get("sources") or [],
         "images": images,
         "rounds": raw.get("rounds", 0),

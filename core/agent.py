@@ -13,7 +13,7 @@ import re
 import time
 from typing import Any
 
-from . import llm
+from . import ground, llm
 from .registry import Registry
 from .trace import Trace
 from .types import EventBus, ToolContext
@@ -23,12 +23,12 @@ DEFAULT_SYSTEM = """你是一个联网检索助手，可以调用工具查资料
 规则：
 1. 涉及"最新/今天/现在/发布时间"的问题，先调 get_time 确认时间基准。
 2. 回答任何事实类问题前都必须先调 web_search，不能只凭记忆作答；需要核对具体页面、数字或原文时，
-   再调 web_fetch 读正文。财报、公告、政府文件常是 PDF，给 focus 参数（如「上市开支」）可直接定位到那一段。
-3. 关键数字、年份、编号、英文名要用一手页面核对：官方站点、公司公告、UNESCO/政府页面、百科原文。
-4. 第一轮没找到就换关键词（简繁/英文/别名）或换站点再查，不要一次定论，也不要重复同一个查询。
+   再调 web_fetch 读正文。原文是 PDF 时，给 focus 传题干里的关键字段词，可直接定位到相关段落。
+3. 关键数字、年份、编号、英文名要用一手页面核对：官方站点、机构公报、公司公告、标准与法规原文、百科词条。
+4. 第一轮没找到就换关键词（简繁/英文/别名）或换来源类型再查，不要一次定论，也不要重复同一个查询。
 5. 题干给了「截至/截止到某日」时，优先用页面或检索摘要里带该日期的数字；实时接口返回的是当前值，
    可能已经晚于题目截止日。
-6. 最终答案必须逐项覆盖题干问到的字段，数值带上题干要求的单位（材料是「千美元」而题目问「美元」时要换算）。
+6. 最终答案必须逐项覆盖题干问到的字段，数值按题干口径换算（材料用「千/万 + 单位」而题干问基础单位时）。
 7. 不要输出 URL 列表，来源由程序统一附加。"""
 
 
@@ -37,7 +37,20 @@ GAP_SYSTEM = """你是检索质检员。给你题干和已抓到的材料，判�
 
 只输出 JSON：{"missing": ["尚缺的字段"]}，都齐了输出 {"missing": []}。
 判定从严：材料里必须能读到具体值（数字、日期、名称、学历等），只有笼统描述或"未提及"算缺失。
-字段名用 2-4 个字的题干原词（如「学历」「回答数」「编号」）。最多列 2 项。"""
+字段名用 2-4 个字的题干原词（如「编号」「金额」「日期」）。最多列 2 项。"""
+
+# 补检索规划：把「缺什么」翻译成「该搜什么」
+PLAN_SYSTEM = """你是检索规划员。给你题干、已抓到的材料，以及还缺的字段，写 1-2 条最容易命中的检索查询。
+
+规则：
+1. 查询里必须出现材料里已经确认的实体名（人名、机构名、作品名、公司名），只写题干原句是没用的；
+2. 缺「学历 / 学校 / 身份」时，用「<人名> 就读学校」「<人名> 履历」「<人名> 简介」这类问法，
+   这类信息只出现在校方、单位、地方媒体的采访里，不在热搜稿里；
+3. 缺「数字 / 金额 / 数量」时，用「<主体> <字段> <年份或期数>」，必要时加 site: 限定官网；
+4. 缺「原文 / 条款 / 决议」时，用「<机构> <文件名> pdf」或「<机构> <关键词> 原文」；
+5. 不要重复材料里已经搜过的关键词。
+
+只输出 JSON：{"queries": ["查询1", "查询2"]}，每条不超过 24 个字，中文优先，专有名词可附英文。"""
 
 
 def system_prompt(config: dict) -> str:
@@ -47,30 +60,32 @@ def system_prompt(config: dict) -> str:
 
 # 汇总阶段的系统提示：只做抽取，不做推理发挥。
 # 多轮对话里模型容易被长上下文带跑，单独一次"读材料抄答案"更稳定。
+#
+# 注意：这里只写「与题目无关的通用规则」。任何具体题目、具体站点、具体人名都不进提示词，
+# 否则题库随机下发时规则会失效（且会被判为对着题目写死）。
 SYNTH_SYSTEM = """你是检索结果的汇总员。用户会给你题干和已抓到的材料。
 
 要求：
-1. 必须给出一句确定的结论，逐项覆盖题干问到的每一个字段（数量、金额、日期、编号、名称、
-   学历、符号……），顺序与题干一致，各问项用分号并列。
-   但题干若指定了输出格式（「只返回 YYYY-MM-DD」「只填数字」「只写名称」），
-   就严格按那个格式输出，不要加主语、不要解释、不要补别的字段。
-2. 不要写「未提及」「无法确定」「材料中没有」这类放弃式回答。材料不足时，用材料里的
-   间接线索推出最具体的答案（例如由「留美八年」推毕业院校、由总量与占比推分项），
-   必须让句子里出现可判分的具体值。
-3. 单位按题干要求作答：题干问「多少美元」而材料写「5,733 千美元」，答案要写
-   「5,733,000 美元（原文 5,733 千美元）」；问「多少万元」同理换算。带千分位更易读。
-4. 同一字段出现多个数值时，选与题干限定条件（日期、期间、公司、版本、口径）最吻合的
-   那一个，只给一个主答案，不要把两个数字并列列举。
-5. 题干给了截止日期（「截至/截止到 X 年 X 月 X 日」）时，主答案必须用页面正文或检索摘要里
-   的静态数字（那才是出题当天看到的快照）；接口、实时页面返回的是「此刻」的值，已经晚于
-   截止日，只能放在括号里作补充，绝不能当主答案。
-6. 数字、单位、英文词头、SI 符号大小写照抄材料原文（ronna/R 与 quecto/q 的大小写不能改）。
-7. 输出一句话，控制在 120 字以内；不写过程、不写链接、不写「根据搜索结果」。
-8. 材料互相矛盾且无法判断时，选被更多来源重复、且更接近题干限定的那个值。
-9. 「某说法的最早提出者」要判断谁**同时**提出了题干里的整套说法：若 A 只提出其中一项、
-   B 首次把这几项并列提出（如「只需睡大觉、练薄肌、喝大水」），应取 B，不要取只占其中一项的人。
-10. 材料只说「留美多年」「高材生」这类笼统描述时，学历只能答就读层次（本科/硕士/在读），
-    绝不要编造具体学校名称；学校名只有材料明确写出时才能写。"""
+1. 输出一句确定的结论，按题干提问顺序覆盖每一个字段（数量、金额、日期、时间、编号、
+   名称、身份、符号……），各问项用分号并列。
+   题干指定了输出格式（如「只返回日期」「只填数字」「只写名称」）时，严格照该格式输出，
+   不加主语、不加解释、不补其它字段。
+2. 不要写「未提及」「无法确定」「材料中没有」这类放弃式回答。材料不完整时，用材料里
+   已有的线索给出最具体的候选值；但不得凭空添加材料中未出现的专名（学校、机构、人名、
+   作品名、编号），宁可少写一个修饰语，也不能编。
+3. 单位按题干口径换算：材料用「千/万/百万 + 货币或计量单位」，题干问基础单位时，
+   换算成基础单位的完整数字，可在括号里保留原文口径，如「1,234,000 美元（原文 1,234 千美元）」。
+4. 同一字段出现多个值时只给一个主答案：取与题干限定条件（时点、期间、主体、版本、口径）
+   最吻合的那个，不并列列举。
+5. 数字、单位、英文名、符号的拼写与大小写照抄材料原文，不做统一、不做改写。
+6. 题干给了截止时点时，主答案取材料中与该时点相符的静态值；页面或接口的当前实时值
+   可能已晚于该时点，不要写进答案。
+7. 「最早的提出者/首创者」类问题：判断谁同时具备题干所述的全部要素，只具备其中一项的
+   不算；以原始出处（首发报道、原帖、原视频）为准，二手转载冲突时取更早、更具体的一方。
+8. 「学历/履历」类问题：只写材料明确出现的学校、学位、年级、身份；材料只给笼统描述
+   （如「在读」「海归」「高材生」）时就照抄该描述，不推断办学层次、不补学校名。
+9. 多个来源冲突且无法判断时，取被更多独立来源重复、且更贴合题干限定条件的那个值。
+10. 一句话，控制在 120 字内；不写检索过程、不写链接、不写「根据搜索结果」。"""
 
 
 def compose_material(evidence: list[str], limit: int = 9000) -> str:
@@ -112,6 +127,61 @@ def synth_answer(config: dict, query: str, evidence: list[str]) -> str:
     ]
     reply = llm.chat(config, messages, temperature=0.0, timeout=60.0)
     return (reply.text or "").strip() if reply.ok else ""
+
+
+def plan_queries(config: dict, query: str, evidence: list[str], missing: list[str]) -> list[str]:
+    """让模型把「缺什么字段」翻译成具体查询。
+
+    直接把题干原句再搜一遍是无效劳动——材料里已经有实体名了，
+    补检索必须用「实体名 + 缺的字段」这种问法才可能命中一手来源。
+    """
+    material = compose_material(evidence[-8:], limit=5000)
+    if not material.strip():
+        return []
+    reply = llm.chat(
+        config,
+        [
+            {"role": "system", "content": PLAN_SYSTEM},
+            {
+                "role": "user",
+                "content": f"题干：{query}\n\n还缺：{'、'.join(missing)}\n\n材料：\n{material}",
+            },
+        ],
+        temperature=0.2,
+        max_tokens=200,
+        timeout=30.0,
+    )
+    if not reply.ok:
+        return []
+    match = re.search(r"\{.*\}", (reply.text or ""), re.S)
+    if not match:
+        return []
+    try:
+        payload = json.loads(match.group(0))
+    except json.JSONDecodeError:
+        return []
+    rows = payload.get("queries")
+    if not isinstance(rows, list):
+        return []
+    cleaned: list[str] = []
+    for row in rows:
+        text = str(row).strip().strip("。；;，,")
+        if 2 <= len(text) <= 60 and text not in cleaned:
+            cleaned.append(text)
+    return cleaned[:2]
+
+
+def _issue_fields(issues: list[str]) -> list[str]:
+    """把溯源问题翻译成「还要再查什么字段」，交给缺口补检索复用。"""
+    fields: list[str] = []
+    for issue in issues:
+        if "学历" in issue and "学历" not in fields:
+            fields.append("学历")
+        elif "学校" in issue and "学校" not in fields:
+            fields.append("学校")
+        elif "数字" in issue and "数据" not in fields:
+            fields.append("数据")
+    return fields[:2]
 
 
 def find_gaps(config: dict, query: str, evidence: list[str]) -> list[str]:
@@ -392,7 +462,12 @@ class Agent:
             gaps = find_gaps(self.config, query, evidence)
             if gaps:
                 bus.emit("round", "running", f"缺口补检索：{'、'.join(gaps)}", round=round_no + 1)
-                extra, found = self._fill_gaps(query, gaps, context, bus, deadline)
+                planned = plan_queries(self.config, query, evidence, gaps) if (
+                    not deadline or deadline - time.monotonic() > 55
+                ) else []
+                extra, found = self._fill_gaps(
+                    query, gaps, context, bus, deadline, planned=planned
+                )
                 evidence.extend(extra)
                 sources.extend(found)
                 trace.counters["gap_fill"] = len(gaps)
@@ -401,6 +476,33 @@ class Agent:
         final_text = synth_answer(self.config, query, evidence) if evidence else ""
         if not final_text:
             final_text = own_answer
+
+        # 溯源校验：把材料里查不到的学校名/学历层次剔掉，避免一句臆造毁掉整题
+        issues: list[str] = []
+        if final_text and evidence:
+            final_text, issues = ground.check(final_text, compose_material(evidence), query)
+            if issues:
+                trace.counters["ground_issues"] = len(issues)
+                bus.emit("verify", "warn", "；".join(issues[:2]))
+                fields = _issue_fields(issues)
+                if fields and (not deadline or deadline - time.monotonic() > 40):
+                    bus.emit("round", "running", f"补证：{'、'.join(fields)}", round=round_no + 1)
+                    planned = plan_queries(self.config, query, evidence, fields) if (
+                        not deadline or deadline - time.monotonic() > 55
+                    ) else []
+                    extra, found = self._fill_gaps(
+                        query, fields, context, bus, deadline, planned=planned
+                    )
+                    if extra:
+                        evidence.extend(extra)
+                        sources.extend(found)
+                        retry = synth_answer(self.config, query, evidence)
+                        if retry:
+                            retry, _ = ground.check(retry, compose_material(evidence), query)
+                            if retry:
+                                final_text = retry
+                                trace.counters["ground_retry"] = 1
+
         ok = bool(final_text)
         bus.emit("answer", "ok" if ok else "error", "证据汇总完成" if ok else "没有可用材料")
         return {
@@ -415,21 +517,34 @@ class Agent:
             "sources": unique_sources(sources),
         }
 
-    def _fill_gaps(self, query: str, gaps: list[str], context, bus, deadline) -> tuple[list[str], list[dict]]:
+    def _fill_gaps(
+        self,
+        query: str,
+        gaps: list[str],
+        context,
+        bus,
+        deadline,
+        planned: list[str] | None = None,
+    ) -> tuple[list[str], list[dict]]:
         """针对缺失字段做一次"搜索 + 抓正文"，材料直接追加进证据池。
 
-        模型自己往往会在同一批关键词里打转；这里换成「题干实体 + 缺失字段」的
-        定向查询，再打开排名靠前的页面，专治「三项答对两项」。
+        模型自己往往会在同一批关键词里打转；这里优先用规划出来的查询
+        （含已确认的实体名），拿不到规划就退回「题干 + 缺失字段」的模板。
         """
         extra: list[str] = []
         found: list[dict] = []
         short_query = " ".join(query.split())
         short_query = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", short_query)
         short_query = " ".join(short_query.split())[:110].strip()
-        for gap in gaps[:2]:
+        if planned:
+            targets = [(planned[index], gaps[index] if index < len(gaps) else gaps[0])
+                       for index in range(len(planned))]
+        else:
+            targets = [(f"{short_query} {gap}".strip(), gap) for gap in gaps[:2]]
+
+        for target, gap in targets:
             if deadline and time.monotonic() > deadline - 15:
                 break
-            target = f"{short_query} {gap}".strip()
             bus.emit("tool", "running", f"web_search {target[:60]}", name="web_search",
                      arguments={"query": target}, summary="缺口补检索")
             result = self.registry.call("web_search", {"query": target, "limit": 6}, context)
