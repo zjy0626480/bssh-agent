@@ -37,6 +37,15 @@ def _handle(args: dict, ctx) -> ToolResult:
 
     report = search_impl.search(query, limit=limit, backends=backends, timeout=timeout)
     if not report.get("ok"):
+        # 跑题结果已被过滤成空：直接告诉模型换什么词，别再让它拿"没有结果"去猜
+        if report.get("offtopic"):
+            primary = report.get("primary") or ""
+            hint = f"这批结果都没命中主体「{primary}」，已全部丢弃。" if primary else "这批结果疑似跑题，已全部丢弃。"
+            return ToolResult(
+                ok=False,
+                error=hint + "请改用 2-8 个字的实体名单独重搜（不要带属性词），拿到页面后再补细节。",
+                data={"report": report},
+            )
         return ToolResult(
             ok=False,
             error="；".join(report.get("errors") or ["没有结果"]),

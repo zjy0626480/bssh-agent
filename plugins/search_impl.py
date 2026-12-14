@@ -146,6 +146,19 @@ def expand_queries(query: str) -> list[str]:
     if not original:
         return []
 
+    # 财务科目类：某科目（上市开支、发行费用、归母净利润…）的具体金额只写在
+    # 交易所公告和年报/中报 PDF 里，新闻稿通常只写大盘数字。追加一条限定 PDF
+    # 的查询，比在新闻稿里反复换词更容易命中原始报表。
+    if any(
+        word in original
+        for word in ("开支", "費用", "费用", "营业成本", "营收", "营业收入", "净利润", "毛利", "归母")
+    ):
+        core = _clean(
+            re.sub(r"是多少|多少|具体|金额|总额|美元|港元|人民币|港币", " ", original)
+        ).strip("？?。.！!，, 、")
+        if len(core) >= 4:
+            return [original, _clean(f"{core} 公告 年报 中期业绩 filetype:pdf")]
+
     # 「最早/首次提出」类问题：曝光度高的人会挤满结果页，追加一条溯源查询
     # （「… 提出者 是谁」），把首发报道和采访捞出来。
     if any(word in original for word in ("最早提出", "首次提出", "最早由谁", "原创者", "出处是谁")):
@@ -985,13 +998,28 @@ def search(
             "site": followup_host,
         }
 
+    # 跑题时把不含主体词的结果剔掉再交给模型。博查这类后端在低曝光实体上会返回
+    # 「百万网红劈腿21人」这种靠单个数字蹭到的页面，留在列表里只会把模型带偏；
+    # 全都不含主体词就返回空，让模型换个短词重搜——空手比带偏强。
+    primary = _primary_term(query)
+    offtopic = _looks_offtopic(query, results)
+    if offtopic and primary and len(primary) >= 2:
+        kept = [
+            item
+            for item in results
+            if primary
+            in f"{item.get('title') or ''} {item.get('snippet') or ''} {item.get('url') or ''}".lower()
+        ]
+        results = kept
+
     payload = {
         "ok": bool(results),
         "query": query,
         "queries": queries,
         "fresh": fresh,
+        "primary": primary,
         "results": results,
-        "offtopic": _looks_offtopic(query, results),
+        "offtopic": offtopic,
         "backends": reports,
         "followup": followup_host,
         "errors": errors,
