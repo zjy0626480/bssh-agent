@@ -45,6 +45,10 @@ DDG_URL = "https://html.duckduckgo.com/html/"
 
 DEFAULT_BACKENDS = "bing,bing-global,tavily"
 
+# 字典/字词类站点：只用来识别「引擎把长查询拆成单字」这种退化，不参与排序权重。
+DICT_HOSTS = ("zdic.net", "hanyuguoxue.com", "guoxuedashi.net", "zdic.com", "cidianwang.com")
+DICT_TITLE_MARKS = ("（汉语", "(汉语", "（漢語", "汉语汉字", "汉语文字", "汉字）", "漢典", "词典网")
+
 # 权威站点判定：只看域名特征，与题目领域无关。
 # 用途有两个：给结果加权（一手来源优先），以及为「二段检索」挑目标站点。
 AUTHORITY_SUFFIXES = (
@@ -328,6 +332,29 @@ def _query_terms(query: str) -> set[str]:
     return {term for term in terms if len(term) >= 2 or term.isdigit()}
 
 
+def _looks_offtopic(query: str, results: list[dict]) -> bool:
+    """粗略判断这批结果是否根本没命中题干主体。
+
+    典型退化：中文引擎把长查询拆成单字，返回「赵（汉语汉字）」这类字典页，
+    表面上"有结果"，实际一条都用不上。这里只用与题目无关的通用信号：
+    题干词项在结果里的命中率，以及字典类词条的占比。
+    """
+    if not results:
+        return True
+    terms = _query_terms(query)
+    best = max((_relevance(terms, item) for item in results), default=0.0)
+    dict_hits = 0
+    for item in results:
+        host = (item.get("host") or "").lower() or (urlparse(item.get("url") or "").netloc or "").lower()
+        title = item.get("title") or ""
+        if any(host == name or host.endswith("." + name) for name in DICT_HOSTS):
+            dict_hits += 1
+        elif any(mark in title for mark in DICT_TITLE_MARKS):
+            dict_hits += 1
+    share = dict_hits / max(1, len(results))
+    return best < 0.12 or (best < 0.25 and share >= 0.6)
+
+
 def _relevance(terms: set[str], item: dict) -> float:
     """0~1 的相关度：标题命中权重最高，其次摘要，最后 URL。"""
     if not terms:
@@ -425,6 +452,28 @@ def _search_duckduckgo(
     return items
 
 
+# Tavily 额度/鉴权一旦失效，本轮不再试：每多问一次就多等一个超时，
+# 而额度用尽时它一定失败——不如把时间留给还活着的后端。
+_TAVILY_GATE = {"dead_until": 0.0, "reason": "", "key": ""}
+
+
+def _tavily_dead_reason(key: str = "") -> str:
+    # 换了 key（重新配置额度）就立刻重试，不要被上一把 key 的失败挡住。
+    if key and _TAVILY_GATE["key"] and key != _TAVILY_GATE["key"]:
+        _TAVILY_GATE.update({"dead_until": 0.0, "reason": ""})
+    _TAVILY_GATE["key"] = key or _TAVILY_GATE["key"]
+    if _TAVILY_GATE["dead_until"] > time.time():
+        return f"Tavily 暂不可用（{_TAVILY_GATE['reason']}）"
+    return ""
+
+
+def _note_tavily_error(exc: Exception) -> None:
+    text = str(exc)
+    if re.search(r"\b(401|402|403|432|433)\b", text):
+        _TAVILY_GATE["dead_until"] = time.time() + 1800
+        _TAVILY_GATE["reason"] = "额度或鉴权失效"
+
+
 def _tavily_request(api_key: str, payload: dict, timeout: float) -> dict:
     """Tavily REST 调用：Bearer 认证，连接/读取分别设超时。"""
     response = requests.post(
@@ -450,6 +499,9 @@ def quick_answer(query: str, timeout: float = 30.0, limit: int = 5) -> dict:
     api_key = os.environ.get("TAVILY_API_KEY")
     if not api_key:
         return {"ok": False, "error": "未配置 TAVILY_API_KEY", "answer": "", "results": []}
+    dead = _tavily_dead_reason(api_key)
+    if dead:
+        return {"ok": False, "error": dead, "answer": "", "results": []}
     payload = {
         "query": query,
         "max_results": limit,
@@ -459,6 +511,7 @@ def quick_answer(query: str, timeout: float = 30.0, limit: int = 5) -> dict:
     try:
         response = _tavily_request(api_key, payload, timeout)
     except Exception as exc:
+        _note_tavily_error(exc)
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}", "answer": "", "results": []}
 
     rows = []
@@ -482,6 +535,9 @@ def _search_tavily(
     api_key = os.environ.get("TAVILY_API_KEY")
     if not api_key:
         raise RuntimeError("未配置 TAVILY_API_KEY")
+    dead = _tavily_dead_reason(api_key)
+    if dead:
+        raise RuntimeError(dead)
     # 直接用 REST 接口，省掉 tavily-python 依赖（打包和部署都更轻）
     # advanced 深度会做多轮召回 + 正文抽取，摘要信息量明显高于 basic；
     # chunks_per_source 让每条结果多给几段最相关正文，省掉一次网页抓取。
@@ -503,7 +559,11 @@ def _search_tavily(
         if response is not None and not response.get("results"):
             response = None
     if response is None:
-        response = _tavily_request(api_key, payload, timeout)
+        try:
+            response = _tavily_request(api_key, payload, timeout)
+        except Exception as exc:
+            _note_tavily_error(exc)
+            raise
 
     items = []
     for row in response.get("results", [])[:limit]:
@@ -803,6 +863,7 @@ def search(
         "queries": queries,
         "fresh": fresh,
         "results": results,
+        "offtopic": _looks_offtopic(query, results),
         "backends": reports,
         "followup": followup_host,
         "errors": errors,

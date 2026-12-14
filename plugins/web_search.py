@@ -44,6 +44,12 @@ def _handle(args: dict, ctx) -> ToolResult:
         )
 
     lines = [f"共 {len(report['results'])} 条（{search_impl.describe_backends(report)}）"]
+    if report.get("offtopic"):
+        # 引擎把长查询拆字时，返回的是一堆同字词条。与其让模型硬读，不如让它换短词重搜。
+        lines.append(
+            "⚠ 这批结果疑似没命中题干主体，请改用 2-8 个字的实体名单独重搜，"
+            "或用 site: 限定到具体站点后再补属性词。"
+        )
     for index, item in enumerate(report["results"], 1):
         marks = []
         if item.get("official"):
@@ -69,7 +75,11 @@ def tools() -> list[ToolSpec]:
             parameters={
                 "type": "object",
                 "properties": {
-                    "query": {"type": "string", "description": "检索关键词，尽量短"},
+                    "query": {
+                        "type": "string",
+                        "description": "检索关键词：2-8 个字，主体名 + 属性词（如「某某 就读学校」"
+                        "「某某 2025 年报 营收」），不要整句复述题干",
+                    },
                     "limit": {"type": "integer", "description": "返回条数，默认 5"},
                     "backends": {
                         "type": "array",
