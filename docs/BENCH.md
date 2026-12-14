@@ -1,9 +1,23 @@
 # 刷榜记录（WebSearch Bench）
 
-平台：`https://bench.ainami.tech:3071` · bench：`websearch-bench@v1` · 7 题
+当前平台：`https://bench.ainami.tech:3072`（2026-12-14 起）· bench：`websearch-bench@v1` · **5 题**
+评测机要求 Runner 版本与平台一致（当前 `a33102e6a9b590c0`），旧版会返回 409。
+
+历史平台：`https://bench.ainami.tech:3071` · `websearch-bench@v1` · 7 题（下表 1–5 轮均为旧平台成绩）。
 评分：`accuracy@1` 优先，其次总 token，再其次耗时；单题上限 180s。
 
-## 迭代过程
+## 2026-12-14 迁移到 3072
+
+- 旧 Runner 提交被拒：`409 Runner 版本不匹配`；从 `/downloads/harness-bench-linux-amd64` 手动替换，
+  `harness-bench --version` = `a33102e6a9b590c0`（旧版备份 `harness-bench.bak-3071`）。
+- 用原私有 User ID 登录，沿用参赛 ID `HB-7C021` 与设备绑定；`harness-bench list` 显示只有
+  `websearch-bench@v1 · 5 题`，题库已从 7 题换成 5 题。
+- 首次跑分 `run_jz3jpniyfxsfmysx5qg3yrrojj`：预检 `image-001` 通过；5/5 提交，
+  0 超时 / 0 格式错误；**89,710 token / 235.00 s**；平台评判进行中（4/5，成绩以页面为准）。
+- 合规：所有模型调用只使用 Runner 下发的 `--baseurl` / `--key`（`bench/headless.py` 覆盖
+  `llm.base_url` 与 `api_key_env`），搜索仍走第三方；预检的临时代理检测已通过。
+
+## 旧平台迭代过程（3071）
 
 | 轮次 | 方案 | 准确率 | 总 token | 总耗时 | 名次 |
 |---|---|---|---|---|---|
