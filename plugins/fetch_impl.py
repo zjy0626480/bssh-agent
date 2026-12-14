@@ -90,6 +90,22 @@ NOISE_MARKERS = (
     "注册登录",
 )
 
+# 反爬/合规弹窗、Cookie 同意条、订阅引导：正文抽取常把它们排在文章前面，
+# 一页 2600 字的窗口里能占掉小半，属于纯噪声。长句也要按句式滤掉。
+BOILERPLATE_PATTERNS = (
+    re.compile(r"manage (your )?(consent|preferences|cookies)", re.I),
+    re.compile(r"we use (technologies like )?cookies", re.I),
+    re.compile(r"this (web)?site uses cookies", re.I),
+    re.compile(r"accept (all )?(cookies|the use of cookies)", re.I),
+    re.compile(r"(privacy|terms of (service|use)) (policy|notice)", re.I),
+    re.compile(r"all rights reserved", re.I),
+    re.compile(r"skip to (main )?content", re.I),
+    re.compile(r"enable javascript|javascript is (disabled|required)", re.I),
+    re.compile(r"subscribe (to )?(our|the) newsletter", re.I),
+    re.compile(r"sign in to (continue|your account)", re.I),
+    re.compile(r"advertisement\s*$", re.I),
+)
+
 
 def _collapse(text: str) -> str:
     text = (text or "").replace("\xa0", " ").replace("\r\n", "\n").replace("\r", "\n")
@@ -107,6 +123,9 @@ def _clean_lines(text: str) -> str:
         if len(line) < 4:
             continue
         if len(line) < 45 and any(marker in line for marker in NOISE_MARKERS):
+            continue
+        # 弹窗/同意条：句式识别，不看长度
+        if len(line) < 220 and any(pattern.search(line) for pattern in BOILERPLATE_PATTERNS):
             continue
         key = line[:60]
         if key in seen:
@@ -330,7 +349,7 @@ HOST_FAIL_LIMIT = 2
 HOST_FAIL_TTL = 180.0
 
 _PROXY_STATE = {"fails": 0, "ts": 0.0}
-PROXY_FAIL_LIMIT = 2
+PROXY_FAIL_LIMIT = 1
 
 
 def _host_state(host: str) -> dict | None:
@@ -364,7 +383,9 @@ def _proxy_text(url: str, timeout: float = 15.0) -> dict | None:
         response = requests.get(
             f"https://r.jina.ai/{url}",
             headers={"User-Agent": USER_AGENT, "Accept": "text/plain"},
-            timeout=(4, timeout),
+            # 连接 2.5s 就够判断代理是否可达：代理只在"站点被反爬挡住"时才用，
+            # 预算有限，不能在这里白等一个 10s 连接超时。
+            timeout=(2.5, min(8.0, timeout)),
         )
         response.raise_for_status()
         text = _clean_lines(_collapse(response.text))
@@ -577,7 +598,7 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
                 proxied["text"] = focused[:max_chars]
                 proxied["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
                 return proxied
-            _note_host_fail(host, error_text, hard=hard_fail)
+            _note_host_fail(host, error_text, hard=hard_fail or status in (401, 403, 429))
             return {
                 "ok": False,
                 "url": url,

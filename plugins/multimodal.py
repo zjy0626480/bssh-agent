@@ -25,7 +25,11 @@ _SETTINGS: dict = {"max_images": 2, "inline": True, "max_bytes": 4_000_000}
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
 URL_RE = re.compile(r"https?://[^\s<>\"'）)\]，。]+", re.IGNORECASE)
 MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)\)")
-PATH_RE = re.compile(r"(?:^|[\s\"'(])((?:/|~|\./)[^\s\"'()]+\.(?:png|jpe?g|webp|gif|bmp))", re.IGNORECASE)
+# 本地路径：/abs、~/、./、以及 Windows 盘符 C:\ 或 C:/
+PATH_RE = re.compile(
+    r"(?:^|[\s\"'(])((?:[/~.]|[A-Za-z]:[\\/])[^\s\"'()]*\.(?:png|jpe?g|webp|gif|bmp))",
+    re.IGNORECASE,
+)
 
 
 def setup(settings: dict) -> None:
@@ -48,6 +52,9 @@ def extract_images(text: str, limit: int | None = None) -> list[str]:
 
     for match in MARKDOWN_IMAGE_RE.findall(text or ""):
         found.append(match.strip())
+    # file:// 链接单独认：路径分隔符会和普通路径规则打架
+    for match in re.findall(r"file://[^\s<>\"'）)\]，。]+", text or "", re.IGNORECASE):
+        found.append(match.strip())
     for url in URL_RE.findall(text or ""):
         if _looks_like_image(url):
             found.append(url)
@@ -66,8 +73,14 @@ def extract_images(text: str, limit: int | None = None) -> list[str]:
 def to_data_uri(ref: str, max_bytes: int | None = None) -> tuple[str, str]:
     """把图片引用转成 data URI；返回 (uri, error)。"""
     limit = int(max_bytes or _SETTINGS.get("max_bytes", 4_000_000))
+    ref = (ref or "").strip().strip("<>\"'")
     if ref.startswith("data:"):
         return ref, ""
+    # 题干里可能给的是 file:// 链接，去掉协议头按本地文件读
+    if ref.lower().startswith("file://"):
+        ref = ref[7:]
+        if ref.startswith("/") and re.match(r"^/[A-Za-z]:", ref):
+            ref = ref[1:]
 
     if ref.startswith("http://") or ref.startswith("https://"):
         try:

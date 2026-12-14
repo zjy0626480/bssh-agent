@@ -990,7 +990,7 @@ def format_results(report: dict) -> str:
         lines.append(
             f"{index}. {item['title']}  [{sources}]\n"
             f"   {item['url']}\n"
-            f"   {item['snippet'][:180]}"
+            f"   {item['snippet'][:300]}"
         )
     return "\n".join(lines)
 

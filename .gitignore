@@ -8,6 +8,7 @@ venv/
 # 运行产物（记忆、轨迹、缓存都不进仓库）
 var/
 *.log
+dsh_trace.jsonl
 
 # 本地密钥
 .env

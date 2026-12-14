@@ -245,6 +245,13 @@ def main() -> int:
         )
 
     steps = (result.get("trace") or {}).get("steps") or []
+    # 模型网关不可用（余额不足、凭据失效、限流）时必须显式喊出来：
+    # 这时答案只是预检索兜底，交上去等于白烧一次提交机会。
+    answer_block = result.get("answer") or {}
+    if result.get("degraded"):
+        log(f"降级：模型不可用，已用预检索答案兜底（{answer_block.get('error') or '无错误详情'}）")
+    elif not answer_block.get("ok"):
+        log(f"异常：模型未产出答案（{answer_block.get('error') or '未知原因'}）")
     log(f"完成：{len(steps)} 步 · {result.get('elapsed_ms', 0)}ms · 答案 {len(final)} 字")
 
     # 可选：把每题的题干 / 作答 / 用量落盘，便于赛后复盘（不影响 stdout）

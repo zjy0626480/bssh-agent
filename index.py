@@ -188,6 +188,26 @@ def _seed_answer(config: dict, question: str) -> str:
     return answer[:1200] if answer and not _degenerate(answer) else ""
 
 
+def _equivalent_present(value: float, text: str) -> bool:
+    """答案里是否已经用别的量级写法给过这个数（680,985 百万 / 6809.85 亿 / 6,809.85亿）。
+
+    判分只看一句话，同一笔钱写三遍既占字数又容易让比对逻辑挑错值，
+    所以补全值之前先确认它没被等价写法覆盖。
+    """
+    for match in re.finditer(r"\d[\d,]*(?:\.\d+)?", text or ""):
+        digits = match.group(0).replace(",", "")
+        try:
+            number = float(digits)
+        except ValueError:
+            continue
+        if not number:
+            continue
+        for factor in (1, 1_000, 1e-3, 10_000, 1e-4, 1e6, 1e-6, 1e8, 1e-8):
+            if abs(number * factor - value) <= max(1e-6, abs(value) * 1e-6):
+                return True
+    return False
+
+
 def _normalize_units(query: str, text: str) -> str:
     """题干问基础单位、答案却用「千/万 + 单位」时，补上换算后的全值。
 
@@ -211,9 +231,9 @@ def _normalize_units(query: str, text: str) -> str:
             value = float(match.group(1).replace(",", "")) * scale[match.group(2)]
         except (ValueError, KeyError):
             return match.group(0)
-        # 模型自己已经换算过（前面或后面写了完整数字）就不再重复标注
-        window = text[max(0, match.start() - 80) : match.end() + 80].replace(" ", "")
-        if f"{value:,.0f}" in window:
+        # 模型自己已经换算过（匹配段之外出现等价数值）就不再重复标注
+        rest = text[: match.start()] + text[match.end() :]
+        if _equivalent_present(value, rest):
             return match.group(0)
         return f"{match.group(0)}（即 {value:,.0f} {currency}）"
 

@@ -78,6 +78,31 @@ trace 文件：var/traces/t1796869862158.json
 
 输出一行 JSON，含 `short_answer`（机器判分用的一句结论）、`answer`（完整回答）、`sources`、`trace`。
 
+## 提交前先在本地跑通（重要）
+
+Runner 只是把平台下发的 `--baseurl / --key` 替换进同一条命令，所以本地这条命令能跑通，
+平台上一般不会出问题。**先用 DeepSeek 官方凭证在本地调通，再提交**（提交机会有限，平台 run 不是调试器）：
+
+```bash
+# 和 Runner 完全一样的命令
+./dsh.cmd --baseurl https://api.deepseek.com --key sk-xxxx prompt "奶娃的由来"
+# Linux / macOS
+./dsh-agent --baseurl https://api.deepseek.com --key sk-xxxx prompt "奶娃的由来"
+```
+
+一键自检（凭证余额 → 静态测试 → 协议格式 → trace 校验 → 缺凭证不回落 .env）：
+
+```bash
+python scripts/precheck.py --key sk-xxxx --count 2
+```
+
+随机题批量自测（跑的是同一套命令行，统计耗时与答案，明细落 `var/selftest_last.json`）：
+
+```bash
+python tests/selftest_random.py --key sk-xxxx
+python tests/selftest_random.py --key sk-xxxx --file tests/questions_hard.txt
+```
+
 ## 目录结构
 
 ```

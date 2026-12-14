@@ -118,14 +118,42 @@ def compose_material(evidence: list[str], limit: int = 9000) -> str:
     return "\n\n".join(pieces)
 
 
-def synth_answer(config: dict, query: str, evidence: list[str]) -> str:
-    """把收集到的材料压成最终一句答案（温度 0，尽量确定）。"""
+def synth_answer(
+    config: dict,
+    query: str,
+    evidence: list[str],
+    draft: str = "",
+    images: list[str] | None = None,
+    content_builder=None,
+    timeout: float = 60.0,
+) -> str:
+    """把收集到的材料压成最终一句答案（温度 0，尽量确定）。
+
+    draft：模型前几轮自己的作答。题干带图时，图里的信息只存在于模型的上下文里，
+    汇总这一步如果只看检索材料，就会把图上读到的事实整段丢掉——所以把初稿
+    作为"仅供参考"的旁证传进去，同时明确要求材料与初稿冲突时以材料为准。
+
+    images/content_builder：把题干图片一并带给汇总模型，让它自己再看一眼。
+    """
     material = compose_material(evidence) or "（没有抓到任何材料）"
+    user_text = f"题干：{query}\n\n材料：\n{material}"
+    if draft and draft.strip():
+        user_text += (
+            "\n\n初稿（前几轮模型自己的作答，可能含题干图片里读到的信息，也可能有错；"
+            "与材料冲突时以材料为准，材料里没有的专名与数字不要照抄）：\n"
+            f"{draft.strip()[:800]}"
+        )
+    content: Any = user_text
+    if images and content_builder:
+        try:
+            content = content_builder(user_text, list(images))
+        except Exception:
+            content = user_text
     messages = [
         {"role": "system", "content": SYNTH_SYSTEM},
-        {"role": "user", "content": f"题干：{query}\n\n材料：\n{material}"},
+        {"role": "user", "content": content},
     ]
-    reply = llm.chat(config, messages, temperature=0.0, timeout=60.0)
+    reply = llm.chat(config, messages, temperature=0.0, timeout=timeout)
     return (reply.text or "").strip() if reply.ok else ""
 
 
@@ -224,6 +252,15 @@ def find_gaps(config: dict, query: str, evidence: list[str]) -> list[str]:
     return cleaned[:2]
 
 
+def _search_query(query: str, limit: int = 80) -> str:
+    """把题干压成一条能直接丢给搜索引擎的关键词串（图片、链接、多余标点都去掉）。"""
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", query or "")
+    text = re.sub(r"https?://\S+", " ", text)
+    text = re.sub(r"[\s\u3000]+", " ", text).strip()
+    text = text.strip("，。；：、！？,.?;:")
+    return text[:limit].strip()
+
+
 def unique_sources(items: list[dict], limit: int = 8) -> list[dict]:
     """按 URL 去重，保留前 limit 条，避免同一页面反复抓取后来源列表刷屏。"""
     merged: list[dict] = []
@@ -270,6 +307,30 @@ class Agent:
     def __init__(self, config: dict, registry: Registry) -> None:
         self.config = config
         self.registry = registry
+
+    def _image_content(self, text: str, images: list[str]):
+        """把题干图片拼进汇总请求；没有 multimodal 插件时退回纯文本。"""
+        try:
+            payload = self.registry.run_hook("answer_content", {"content": text, "images": list(images)})
+        except Exception:
+            return text
+        built = payload.get("content") if isinstance(payload, dict) else None
+        return built if isinstance(built, (list, str)) else text
+
+    def _synth(self, query: str, evidence: list[str], draft: str, images: list[str], remaining: float | None) -> str:
+        """统一入口：带初稿、带图、按剩余预算给超时。"""
+        timeout = 60.0
+        if remaining is not None:
+            timeout = max(15.0, min(60.0, remaining - 5.0))
+        return synth_answer(
+            self.config,
+            query,
+            evidence,
+            draft=draft,
+            images=images,
+            content_builder=self._image_content if images else None,
+            timeout=timeout,
+        )
 
     def ask(
         self,
@@ -457,6 +518,20 @@ class Agent:
                     }
                 )
 
+        # 一次工具都没调用就作答：说明模型在凭记忆答，证据池是空的。
+        # 判分只认一句结论，"记得的数字"无法核对，多问项的题还会整项漏掉。
+        # 这里强制补一轮检索，把材料垫上再汇总（带图的题除外：图里的信息模型已经读到了）。
+        if calls_made == 0 and not context.images and (not deadline or deadline - time.monotonic() > 35):
+            bus.emit("round", "running", "未检索就作答，强制补一轮检索", round=round_no + 1)
+            forced = _search_query(query)
+            if forced:
+                extra, found = self._fill_gaps(
+                    query, ["关键数据"], context, bus, deadline, planned=[forced]
+                )
+                evidence.extend(extra)
+                sources.extend(found)
+                trace.counters["forced_search"] = 1
+
         # 缺口自检：题干问了三项只查到两项时，定向补一轮再汇总
         if evidence and (not deadline or deadline - time.monotonic() > 40):
             gaps = find_gaps(self.config, query, evidence)
@@ -473,7 +548,8 @@ class Agent:
                 trace.counters["gap_fill"] = len(gaps)
 
         # 统一汇总：只喂证据、温度 0，避免多轮上下文把结论带偏
-        final_text = synth_answer(self.config, query, evidence) if evidence else ""
+        remain = (deadline - time.monotonic()) if deadline else None
+        final_text = self._synth(query, evidence, own_answer, context.images, remain) if evidence else ""
         if not final_text:
             final_text = own_answer
 
@@ -496,7 +572,8 @@ class Agent:
                     if extra:
                         evidence.extend(extra)
                         sources.extend(found)
-                        retry = synth_answer(self.config, query, evidence)
+                        remain = (deadline - time.monotonic()) if deadline else None
+                        retry = self._synth(query, evidence, own_answer, context.images, remain)
                         if retry:
                             retry, _ = ground.check(retry, compose_material(evidence), query)
                             if retry:
