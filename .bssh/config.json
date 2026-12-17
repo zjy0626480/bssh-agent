@@ -47,6 +47,7 @@
     "web_search": {
       "backends": [
         "bocha",
+        "firecrawl",
         "tavily",
         "bing",
         "bing-global"

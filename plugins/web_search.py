@@ -154,7 +154,7 @@ def tools() -> list[ToolSpec]:
                     "backends": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "可选，指定后端：bing / bing-global / duckduckgo / tavily",
+                        "description": "可选，指定后端：bocha / firecrawl / tavily / bing / bing-global / duckduckgo",
                     },
                 },
                 "required": ["query"],

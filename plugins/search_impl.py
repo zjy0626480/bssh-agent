@@ -45,7 +45,7 @@ BING_CN_URL = "https://cn.bing.com/search"
 BING_GLOBAL_URL = "https://www.bing.com/search"
 DDG_URL = "https://html.duckduckgo.com/html/"
 
-DEFAULT_BACKENDS = "bocha,tavily,bing,bing-global"
+DEFAULT_BACKENDS = "bocha,firecrawl,tavily,bing,bing-global"
 
 # 字典/字词类站点：只用来识别「引擎把长查询拆成单字」这种退化，不参与排序权重。
 DICT_HOSTS = (
@@ -436,8 +436,8 @@ def _wants_extreme_item(query: str) -> bool:
 # 这类题的通用搜索很容易被同名品牌、百科、二手报道带偏，必须做站内定向。
 # 只按问句形状识别，不含任何站点名、平台名或题目实体。
 _SPECIFIED_SOURCE_RE = re.compile(
-    r"官网|官方网站|官方博客|个人主页|主页|视频页|频道|博客|博主|大\s*V|"
-    r"公布|账号|平台|页面|简介页|资料页",
+    r"官网|官方网站|官方博客|官方账号|个人主页|主页|视频页|频道|博客|博主|大\s*V|"
+    r"账号|简介页|资料页",
     re.I,
 )
 _HANDLE_RE = re.compile(r"@([A-Za-z0-9_.]{3,})")
@@ -1286,16 +1286,107 @@ def _search_bocha(
     return items
 
 
+# Firecrawl Search：POST /v2/search，Bearer 鉴权，返回 data.web 的 url/title/description。
+# 计费 2 credits / 10 条；scrapeOptions 会按结果条数另计 credit，故默认不抓正文，
+# 只把它当成「博查之外的第二套独立索引」，正文细节仍交给 web_fetch。
+FIRECRAWL_URL = "https://api.firecrawl.dev/v2/search"
+
+# 额度或鉴权失效后熔断，避免每个方向都白打一次
+_FIRECRAWL_GATE = {"dead_until": 0.0, "reason": "", "key": ""}
+
+
+def _firecrawl_dead_reason(key: str = "") -> str:
+    if key and _FIRECRAWL_GATE["key"] and key != _FIRECRAWL_GATE["key"]:
+        _FIRECRAWL_GATE.update({"dead_until": 0.0, "reason": ""})
+    _FIRECRAWL_GATE["key"] = key or _FIRECRAWL_GATE["key"]
+    if _FIRECRAWL_GATE["dead_until"] > time.time():
+        return f"Firecrawl 暂不可用（{_FIRECRAWL_GATE['reason']}）"
+    return ""
+
+
+def _note_firecrawl_error(exc: Exception) -> None:
+    text = str(exc)
+    if any(code in text for code in (" 401 ", " 402 ", " 403 ", " 429 ", " 432 ", " 433 ")):
+        _FIRECRAWL_GATE["dead_until"] = time.time() + 1800
+        _FIRECRAWL_GATE["reason"] = "额度或鉴权失效"
+
+
+def _search_firecrawl(
+    query: str, limit: int, timeout: float, fresh: bool = False
+) -> list[dict]:
+    """Firecrawl Search：独立索引，description 通常贴着查询词，作为博查的第二来源。
+
+    未配置 FIRECRAWL_API_KEY 时直接报错跳过，不影响其它后端；
+    只查 web 源（不混 news/images），不默认传 scrapeOptions，省 credit。
+    """
+    load_env()
+    api_key = os.environ.get("FIRECRAWL_API_KEY")
+    if not api_key:
+        raise RuntimeError("未配置 FIRECRAWL_API_KEY")
+    dead = _firecrawl_dead_reason(api_key)
+    if dead:
+        raise RuntimeError(dead)
+    payload = {
+        "query": query,
+        "limit": max(1, min(limit, 8)),
+        "sources": ["web"],
+    }
+    headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
+    try:
+        response = requests.post(
+            FIRECRAWL_URL, json=payload, headers=headers, timeout=(6, timeout)
+        )
+        response.raise_for_status()
+        body = response.json()
+    except Exception as exc:  # noqa: BLE001
+        _note_firecrawl_error(exc)
+        raise RuntimeError(f"Firecrawl 请求失败：{type(exc).__name__}: {exc}") from exc
+
+    if body.get("success") is False:
+        raise RuntimeError(
+            f"Firecrawl 返回失败：{body.get('error') or body.get('message') or ''}"
+        )
+
+    data = body.get("data")
+    # v2 返回 {"data": {"web": [...]}}；通用化兜底：data 直接是列表也能读
+    rows: list[dict] = []
+    if isinstance(data, dict):
+        rows = data.get("web") or []
+    elif isinstance(data, list):
+        rows = data
+    items: list[dict] = []
+    for row in rows[:limit]:
+        url = row.get("url") or ""
+        if not url:
+            continue
+        text = _clean(
+            row.get("description") or row.get("markdown") or row.get("snippet") or ""
+        )
+        items.append(
+            {
+                "title": _clean(row.get("title") or ""),
+                "url": url,
+                "snippet": text[:700],
+                "date": (row.get("date") or "")[:10],
+            }
+        )
+    if not items:
+        raise RuntimeError("Firecrawl 没有返回结果")
+    return items
+
+
 BACKENDS = {
     "bing": _search_bing,
     "bing-global": _search_bing_global,
     "duckduckgo": _search_duckduckgo,
     "tavily": _search_tavily,
     "bocha": _search_bocha,
+    "firecrawl": _search_firecrawl,
 }
 
 # 查询扩展变体交给所有后端跑：Tavily 对自然语言问句和关键词串的召回不同，
 # 两个变体并行发出只多几百毫秒，覆盖度提升明显。
+# Firecrawl 按次计费，不参与多变体：只用主查询跑一次，控制 credit 消耗。
 MULTI_QUERY_BACKENDS = {"bing", "bing-global", "duckduckgo", "tavily", "bocha"}
 
 
@@ -1710,6 +1801,7 @@ BACKEND_FAMILY = {
     "duckduckgo": "duckduckgo",
     "tavily": "tavily",
     "bocha": "bocha",
+    "firecrawl": "firecrawl",
 }
 
 FAMILY_WEIGHTS = {
@@ -1717,6 +1809,7 @@ FAMILY_WEIGHTS = {
     "duckduckgo": 1.0,
     "tavily": 1.15,  # Tavily 已经做过正文抽取，通常质量更稳
     "bocha": 1.15,   # 博查同样返回正文摘要，中文召回稳
+    "firecrawl": 1.1,  # 独立索引 + 相关片段的 description，作为第二检索源
 }
 
 FAMILY_WEIGHTS_FALLBACK = 1.0
