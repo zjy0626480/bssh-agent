@@ -304,6 +304,107 @@ def _doc_links(text: str, base_url: str, focus: str = "", limit: int = DOC_LINK_
     return [item for _score, item in scored[:limit]]
 
 
+# 页面内容图：按 URL 路径/alt 的结构特征打分，不依赖任何站点词表或题目实体。
+# 图标、头像、banner、追踪像素、分享按钮这类装饰图一律排除，只留可能承载信息的内容图。
+IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".svg")
+IMAGE_NOISE_WORDS = (
+    "logo", "icon", "avatar", "sprite", "banner", "bg-", "/bg", "background",
+    "placeholder", "spacer", "pixel", "tracking", "beacon", "blank", "loading",
+    "gradient", "arrow", "/btn", "button", "emoticon", "qrcode", "qr_code",
+    "qr-", "share", "wechat", "weibo", "facebook", "twitter", "gift", "ad-",
+)
+PAGE_IMAGE_LIMIT = 6
+
+
+def _image_url(src: str, base_url: str) -> str:
+    """把 img 的各种延迟加载属性里的地址规范成绝对 http(s) URL。"""
+    src = (src or "").strip()
+    if not src or src.startswith(("data:", "blob:", "javascript:", "#")):
+        return ""
+    # srcset 可能是 "a.png 1x, b.png 2x"，取最后一个（通常是最大尺寸）
+    if "," in src and " " in src:
+        src = src.rsplit(",", 1)[-1].strip().split(" ")[0]
+    url = urljoin(base_url, src).split("#")[0]
+    return url if url.lower().startswith("http") else ""
+
+
+def _page_images(
+    text: str, base_url: str, focus: str = "", limit: int = PAGE_IMAGE_LIMIT
+) -> list[dict]:
+    """从 HTML 里挑出可能是「正文配图」的图片，按可能性排序。
+
+    判定只看结构：og:image +4、img 有足够宽高 +2、alt 有描述 +1、
+    位于 article/main 容器内 +1、命中 focus 关键词 +2；路径/alt 含装饰词直接排除。
+    """
+    if not text or "<img" not in text.lower() and "og:image" not in text.lower():
+        return []
+    try:
+        tree = LH.fromstring(text)
+    except Exception:
+        return []
+
+    focus_terms = [w for w in re.split(r"[\s，。、,;；:：]+", focus or "") if len(w) >= 2]
+    scored: list[tuple[int, dict]] = []
+    seen: set[str] = set()
+
+    # 先挖 head 里的社交分享图：这类图是发布方指定的正文主图
+    for meta in tree.xpath('//meta[@property="og:image" or @name="twitter:image"]'):
+        url = _image_url(meta.get("content") or "", base_url)
+        if url and url not in seen:
+            seen.add(url)
+            scored.append((4, {"url": url, "alt": "页面主图"}))
+
+    # 删掉导航/页脚/侧栏再取 img：这些区域的图几乎全是 logo 和广告
+    for node in tree.xpath("//" + "|//".join(DROP_TAGS)):
+        parent = node.getparent()
+        if parent is not None:
+            parent.remove(node)
+
+    for node in tree.xpath("//img"):
+        src = (
+            node.get("src")
+            or node.get("data-src")
+            or node.get("data-original")
+            or node.get("data-lazy-src")
+            or node.get("data-echo")
+            or ""
+        )
+        url = _image_url(src, base_url)
+        if not url or url in seen:
+            continue
+        path = urlparse(url).path.lower()
+        alt = _collapse(node.text_content() or "")
+        # 无扩展名又不像图片路径的，多半是占位符或接口，不收
+        if not path.endswith(IMAGE_EXT) and "image" not in path and "img" not in path:
+            continue
+        haystack = f"{path} {alt}".lower()
+        if any(word in haystack for word in IMAGE_NOISE_WORDS):
+            continue
+        width = node.get("width") or ""
+        height = node.get("height") or ""
+        try:
+            width_n, height_n = int(re.sub(r"\D", "", width) or 0), int(re.sub(r"\D", "", height) or 0)
+        except ValueError:
+            width_n = height_n = 0
+        # 明确标成小尺寸的是图标，不是内容图
+        if (0 < width_n < 60) or (0 < height_n < 60):
+            continue
+        score = 1
+        if width_n >= 200 or height_n >= 200:
+            score += 2
+        if len(alt) >= 4:
+            score += 1
+        if any(ancestor.tag in ("article", "main", "figure") for ancestor in node.iterancestors()):
+            score += 1
+        if focus_terms and any(term.lower() in haystack for term in focus_terms):
+            score += 2
+        seen.add(url)
+        scored.append((score, {"url": url, "alt": alt[:60]}))
+
+    scored.sort(key=lambda item: -item[0])
+    return [item for _score, item in scored[:limit]]
+
+
 def _quality(chars: int, paragraphs: int) -> str:
     if chars >= 1200 and paragraphs >= 5:
         return "high"
@@ -824,6 +925,7 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
 
     title = ""
     doc_links: list[dict] = []
+    page_images: list[dict] = []
     try:
         if "json" in content_type:
             data = json.loads(_decode(raw, response.encoding))
@@ -833,6 +935,7 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
             markup = _decode_html(raw, response.encoding)
             title, text = _extract_html(markup)
             doc_links = _doc_links(markup, response.url, focus)
+            page_images = _page_images(markup, response.url, focus)
         else:
             text = _collapse(_decode(raw, response.encoding))
     except Exception as exc:
@@ -879,6 +982,7 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
         "truncated": truncated,
         "text": visible,
         "doc_links": doc_links,
+        "page_images": page_images,
         "elapsed_ms": int((time.perf_counter() - started) * 1000),
     }
 

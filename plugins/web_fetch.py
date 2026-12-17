@@ -69,6 +69,15 @@ def _handle(args: dict, ctx) -> ToolResult:
             for index, item in enumerate(links[:4], 1)
         )
         body = f"{body}\n\n本页链到的原始文件（要具体数字/条款就直接 web_fetch 这些地址）：\n{rows}"
+    # 题干只给网址、要问「这张图讲了什么」时，图在页面里而不在题干里。
+    # 把正文配图地址回填给模型，模型再用 attach_image 读图就能走通完整链路。
+    images = page.get("page_images") or []
+    if images:
+        rows = "\n".join(
+            f"{index}. {item.get('alt') or '正文配图'} → {item.get('url')}"
+            for index, item in enumerate(images[:4], 1)
+        )
+        body = f"{body}\n\n本页正文图片（问题问到图里内容时用 attach_image 读这些地址再回答）：\n{rows}"
     return ToolResult(ok=True, content=f"{header}\n{page.get('url')}\n\n{body}", data={"page": page})
 
 
@@ -79,7 +88,8 @@ def tools() -> list[ToolSpec]:
             description=(
                 "抓取网页正文并按文本密度提取可读内容，支持 HTML / JSON / PDF。"
                 "给多个 URL 时会并行试抓、自动回退；403 等反爬会自动换移动端 UA 与文本代理。"
-                "结果末尾会列出该页链到的公告/年报/PDF，需要原始数字时继续抓这些地址。"
+                "结果末尾会列出该页链到的公告/年报/PDF，需要原始数字时继续抓这些地址；"
+                "也会列出正文配图地址，题目问图里内容时用 attach_image 读图再答。"
             ),
             parameters={
                 "type": "object",

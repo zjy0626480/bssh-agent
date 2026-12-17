@@ -223,6 +223,49 @@ check(
     agent_mod._company_guess("minimax 2026 年中期业绩当中，上市开支是多少美元？"),
 )
 
+# ---------------------------------------------------------------- 8. 网页图片链路（题干给网址、图在页面里）
+IMG_PAGE = """<html><head>
+<meta property="og:image" content="/img/main-chart.png"></head><body>
+<nav><img src="/logo.png" width="100" height="30"></nav>
+<article><p>正文配图：<img src="/img/data-table.png" width="800" height="600" alt="数据表">
+<img data-src="/img/signature.jpg" alt="签章"></p></article>
+<footer><img src="/qrcode.png" width="90" height="90"></footer>
+</body></html>"""
+page_imgs = fetch_impl._page_images(IMG_PAGE, "https://demo.example.com/page", focus="数据")
+img_urls = [item["url"] for item in page_imgs]
+check("提取 og:image 主图", any(u.endswith("main-chart.png") for u in img_urls), str(img_urls))
+check("提取正文内容图", any(u.endswith("data-table.png") for u in img_urls), str(img_urls))
+check("提取延迟加载图", any(u.endswith("signature.jpg") for u in img_urls), str(img_urls))
+check("滤掉导航 logo", all("logo" not in u for u in img_urls), str(img_urls))
+check("滤掉页脚二维码", all("qrcode" not in u for u in img_urls), str(img_urls))
+check("图片路径补成绝对地址", all(u.startswith("http") for u in img_urls), str(img_urls))
+
+from plugins import web_fetch as web_fetch_mod  # noqa: E402
+
+# web_fetch 把页内图片地址回填给模型，模型才能用 attach_image 看图
+class _Ctx:
+    query = ""
+    images = []
+    settings = {}
+
+fake_page = {
+    "ok": True,
+    "title": "示例页",
+    "url": "https://demo.example.com/page",
+    "chars": 500,
+    "quality": "high",
+    "text": "正文内容",
+    "doc_links": [],
+    "page_images": [{"url": "https://demo.example.com/img/data-table.png", "alt": "数据表"}],
+}
+_orig_fetch = fetch_impl.fetch
+try:
+    fetch_impl.fetch = lambda *a, **k: fake_page
+    wf_result = web_fetch_mod._handle({"url": fake_page["url"]}, _Ctx())
+finally:
+    fetch_impl.fetch = _orig_fetch
+check("web_fetch 回填页内图片地址", "attach_image" in wf_result.content and "data-table.png" in wf_result.content, wf_result.content[-160:])
+
 # ---------------------------------------------------------------- 汇总
 passed = sum(1 for _name, ok, _detail in results if ok)
 for name, ok, detail in results:

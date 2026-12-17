@@ -35,17 +35,20 @@ FACT = "本项目 2026 年度核定预算为 4820 万元，承担单位为滨海
 
 PAGE = f"""<!doctype html>
 <html lang="zh-CN"><head><meta charset="utf-8">
-<title>冷门测试页 · 项目公示</title></head>
+<title>冷门测试页 · 项目公示</title>
+<meta property="og:image" content="/images/hero-budget-chart.png">
+</head>
 <body>
-<nav><a href="/about">关于我们</a> <a href="/login">登录</a></nav>
+<nav><img src="/static/logo.png" width="120" height="40"><a href="/about">关于我们</a> <a href="/login">登录</a></nav>
 <article>
   <h1>项目公示</h1>
   <p>本页为离线自测用的冷门页面，正文只出现一次关键信息。</p>
   <p>{FACT}</p>
-  <p>项目编号：{TOKEN}，其余细节见附件。</p>
+  <p>经费构成见下图：<img src="/images/budget-breakdown.png" width="640" height="480" alt="经费构成图"></p>
+  <p>项目编号：{TOKEN}，其余细节见附件。<img data-src="/images/approval-seal.jpg" alt="审批盖章"></p>
   <p><a href="/files/2026-budget-disclosure.pdf">2026 年度预算披露公告 (PDF)</a></p>
 </article>
-<footer>版权所有</footer>
+<footer><img src="/static/qrcode.png" width="80" height="80">版权所有</footer>
 </body></html>
 """
 
@@ -87,6 +90,21 @@ def main() -> int:
             any(str(item.get("url", "")).endswith("2026-budget-disclosure.pdf") for item in links),
             str(links),
         )
+        # 图片链路：正文配图要被提取，导航栏 logo / 页脚二维码等装饰图要滤掉
+        images = page.get("page_images") or []
+        img_urls = [str(item.get("url", "")) for item in images]
+        check("og:image 页面主图被提取", any(u.endswith("hero-budget-chart.png") for u in img_urls), str(img_urls))
+        check("正文内容图被提取", any(u.endswith("budget-breakdown.png") for u in img_urls), str(img_urls))
+        check("延迟加载的内容图被提取", any(u.endswith("approval-seal.jpg") for u in img_urls), str(img_urls))
+        check("导航 logo 被滤掉", all("logo" not in u for u in img_urls), str(img_urls))
+        check("页脚二维码被滤掉", all("qrcode" not in u for u in img_urls), str(img_urls))
+        check("图片地址补成绝对 URL", all(u.startswith("http") for u in img_urls), str(img_urls))
+
+        # 从题干只给网址的问句里，multimodal 不应凭空造图；图应来自页面抓取结果
+        from plugins import multimodal  # noqa: E402
+
+        text_only_images = multimodal.extract_images(f"这个页面讲了什么：{url}")
+        check("题干无图片链接时不臆造图片", text_only_images == [], str(text_only_images))
     finally:
         server.shutdown()
         server.server_close()
