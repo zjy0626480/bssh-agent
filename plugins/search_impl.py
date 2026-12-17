@@ -391,6 +391,21 @@ def _wants_image_task(query: str) -> bool:
     return bool(_IMAGE_TASK_RE.search(query or ""))
 
 
+# 指定来源题：题干点名了要去某个官网/主页/频道/账号查，而不是问一个泛事实。
+# 这类题的通用搜索很容易被同名品牌、百科、二手报道带偏，必须做站内定向。
+# 只按问句形状识别，不含任何站点名、平台名或题目实体。
+_SPECIFIED_SOURCE_RE = re.compile(
+    r"官网|官方网站|官方博客|个人主页|主页|视频页|频道|博客|博主|大\s*V|"
+    r"公布|账号|平台|页面|简介页|资料页",
+    re.I,
+)
+_HANDLE_RE = re.compile(r"@([A-Za-z0-9_.]{3,})")
+
+
+def _wants_specified_source(query: str) -> bool:
+    return bool(_SPECIFIED_SOURCE_RE.search(query or "")) or bool(_HANDLE_RE.search(query or ""))
+
+
 def plan_directions(query: str, original: str = "") -> list[tuple[str, str]]:
     """把一次检索拆成 3-5 个并行的「方向子任务」（总分总架构）。
 
@@ -446,15 +461,26 @@ def plan_directions(query: str, original: str = "") -> list[tuple[str, str]]:
     if 6 <= len(orig_text):
         add("原题", orig_text[:80])
 
-    # 题型专用方向：列表统计题要命中列表/归档页，图内数据题要命中带图的原文页。
-    # 两者都只替代原来的「主体」方向，不增加并行路数、不多烧检索额度。
+    # 题型专用方向：列表统计题要命中列表/归档页，图内数据题要命中带图的原文页，
+    # 指定来源题要命中账号/站内页。优先级按「越具体越优先」，且只替代原来的
+    # 「主体」方向，不增加并行路数、不多烧检索额度。
     specialized = False
     search_text = f"{query} {original}"
-    if _wants_list_task(search_text) and cleaned:
+    handle = _HANDLE_RE.search(search_text)
+    if handle:
+        # @账号是平台上的唯一标识：原样检索比把账号拆成普通词命中率高得多。
+        add("账号", f"@{handle.group(1)}")
+        specialized = True
+    elif _wants_list_task(search_text) and cleaned:
         add("列表", _clean(f"{cleaned} 列表 通知"))
         specialized = True
     elif _wants_image_task(search_text) and cleaned:
         add("图注", _clean(f"{cleaned} 图片 图注"))
+        specialized = True
+    elif _wants_specified_source(search_text) and cleaned:
+        # 「进入某官网 / 某人主页 / 某频道视频页」这类题，正文答案只在站内页；
+        # 加一条站名信号方向，让结果里出现可定向的官方域名，供 site: 补检使用。
+        add("站内", _clean(f"{cleaned} 官方 主页"))
         specialized = True
 
     # 主体方向：只搜实体名本身。中文引擎对带属性词的长查询容易退化，
@@ -715,16 +741,20 @@ def _is_search_result_page(url: str) -> bool:
     except ValueError:
         return False
     host = _host(url)
-    if host not in _SEARCH_RESULT_HOSTS:
-        return False
     path = (parsed.path or "").lower()
     query = (parsed.query or "").lower()
-    return (
-        path.startswith("/search")
-        or path in {"/s", "/results", "/web"}
-        or "q=" in query
-        or "query=" in query
-    )
+    if host in _SEARCH_RESULT_HOSTS:
+        return (
+            path.startswith("/search")
+            or path in {"/s", "/results", "/web"}
+            or "q=" in query
+            or "query=" in query
+        )
+    # 内容站自己的站内搜索页（如 /search?q=）也只是另一个搜索框，不是原文。
+    # 必须同时有搜索路径和搜索参数才剔除，避免误伤标题里带 search 的正常文章页。
+    if path.startswith("/search") or path in {"/s", "/search/"}:
+        return any(mark in query for mark in ("q=", "wd=", "keyword=", "query="))
+    return False
 
 
 def _unwrap_bing(href: str) -> str:
@@ -1262,17 +1292,30 @@ def is_authority_host(host: str) -> bool:
     return any(host.endswith(suffix) for suffix in AUTHORITY_SUFFIXES)
 
 
-def _discover_authority(results: list[dict], min_hits: int = FOLLOWUP_MIN_HITS) -> str:
-    """从首轮结果里发现「反复出现的权威站点」，用于二段定向检索。
+def _discover_authority(
+    results: list[dict],
+    min_hits: int = FOLLOWUP_MIN_HITS,
+    require_official: bool = True,
+    core_terms: tuple[str, ...] = (),
+) -> str:
+    """从首轮结果里发现「值得定向的站点」，用于二段 site: 补检。
 
-    这是通用能力：不预设题目属于哪个领域，让结果自己说话。
+    默认只认权威站点；指定来源题放宽为「结果里反复出现、且带着题干主体词的站点」，
+    因为这类题的一手页可能在专业站、平台官方域或机构博客上，后缀并不权威。
+    仍然不预设任何站点名或题目实体，候选完全由结果自己给出。
     """
     counts: dict[str, int] = {}
     order: dict[str, int] = {}
     for position, item in enumerate(results):
         host = (item.get("host") or "").lower()
-        if not host or not is_authority_host(host):
+        if not host or _is_search_result_page(item.get("url") or ""):
             continue
+        if require_official and not is_authority_host(host):
+            continue
+        if core_terms:
+            haystack = f"{item.get('title', '')} {item.get('url', '')}".lower()
+            if not any(str(term).lower() in haystack for term in core_terms):
+                continue
         counts[host] = counts.get(host, 0) + 1
         order.setdefault(host, position)
     if not counts:
@@ -1293,16 +1336,28 @@ def _followup_query(query: str, host: str) -> str:
 
 
 def _authority_followup(
-    query: str, results: list[dict], chosen: list[str], limit: int, timeout: float
+    query: str,
+    results: list[dict],
+    chosen: list[str],
+    limit: int,
+    timeout: float,
+    allow_any_host: bool = False,
 ) -> tuple[list[dict], str]:
-    """首轮结果里某权威站点反复出现时，补一条 site: 查询把它的一手页面顶上来。
+    """首轮结果里某站点反复出现时，补一条 site: 查询把它的一手页面顶上来。
 
+    默认只认权威站点；题干指定来源时放宽到「带主体词的重复站点」。
     只补一条、只用一个后端、超时很短，避免为了一点召回把整题时间预算吃掉。
     返回 (补充结果, 目标域名)，没有可补的返回 ([], "")。
     """
     if "site:" in (query or "").lower():
         return [], ""
-    host = _discover_authority(results)
+    core_terms = _candidates(keyword_query(query) or query)[:2] if allow_any_host else ()
+    host = _discover_authority(
+        results,
+        min_hits=1 if allow_any_host else FOLLOWUP_MIN_HITS,
+        require_official=not allow_any_host,
+        core_terms=core_terms,
+    )
     if not host:
         return [], ""
     target = _followup_query(query, host)
@@ -1320,7 +1375,7 @@ def _authority_followup(
         url = item.get("url") or ""
         if not url or _is_search_result_page(url):
             continue
-        if not is_authority_host((urlparse(url).netloc or "").lower()):
+        if not allow_any_host and not is_authority_host((urlparse(url).netloc or "").lower()):
             continue
         fresh.append(item)
     return fresh[:FOLLOWUP_MAX_ITEMS], host
@@ -1490,7 +1545,12 @@ def search(
     followup_host = ""
     if results and not fresh:
         extra, followup_host = _authority_followup(
-            query, results, chosen, limit, min(timeout, FOLLOWUP_TIMEOUT + 2)
+            query,
+            results,
+            chosen,
+            limit,
+            min(timeout, FOLLOWUP_TIMEOUT + 2),
+            allow_any_host=_wants_specified_source(f"{query} {original}"),
         )
         if extra:
             known = {_normalise_url(item.get("url", "")) for item in results}

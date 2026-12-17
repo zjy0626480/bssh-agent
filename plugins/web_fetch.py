@@ -121,11 +121,22 @@ def _handle(args: dict, ctx) -> ToolResult:
         body = f"{body}\n\n{hint}\n{rows}"
 
     if _wants_list(query) and _looks_like_list_page(page):
-        body = (
-            f"{body}\n\n这是列表/归档页钩子：不要只答第一条或凭搜索摘要计数。"
+        hint = (
+            "这是列表/归档页钩子：不要只答第一条或凭搜索摘要计数。"
             "按题干日期区间逐条核对标题和日期，有「下一页/页码」就继续抓取后续页，"
             "最后只返回符合区间和栏目条件的条数或条目。"
         )
+        links = page.get("list_links") or []
+        if links:
+            rows = "\n".join(
+                f"{index}. [{item.get('kind') or '链接'}] {item.get('text') or ''} → {item.get('url')}"
+                for index, item in enumerate(links[:8], 1)
+            )
+            hint += (
+                "\n本页识别到的条目/分页链接（逐条 web_fetch 核对；标为分页的要继续抓）：\n"
+                + rows
+            )
+        body = f"{body}\n\n{hint}"
     return ToolResult(ok=True, content=f"{header}\n{page.get('url')}\n\n{body}", data={"page": page})
 
 

@@ -304,6 +304,50 @@ def _doc_links(text: str, base_url: str, focus: str = "", limit: int = DOC_LINK_
     return [item for _score, item in scored[:limit]]
 
 
+_LIST_PAGE_WORDS = re.compile(r"下一页|下页|末页|尾页|更多|page|pager|分页", re.I)
+_LIST_DATE_LABEL = re.compile(r"20\d{2}[-/年.]\d{1,2}")
+
+
+def _list_links(text: str, base_url: str, limit: int = 8) -> list[dict]:
+    """从列表/归档页挑出「条目」和「分页」链接，供逐条核对和继续翻页。
+
+    只看链接结构：锚文本带日期或路径带年月目录的是条目，锚文本/参数带
+    下一页/page 的是分页。不依赖任何站点名或题目实体，列表页通用。
+    """
+    if not text or "<a" not in text.lower():
+        return []
+    try:
+        tree = LH.fromstring(text)
+    except Exception:
+        return []
+    rows: list[dict] = []
+    seen: set[str] = set()
+    for node in tree.xpath("//a[@href]"):
+        href = (node.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        url = urljoin(base_url, href).split("#")[0]
+        if not url.lower().startswith("http"):
+            continue
+        label = _collapse(node.text_content() or "")
+        parsed = urlparse(url)
+        path = (parsed.path or "").lower()
+        query = (parsed.query or "").lower()
+        if _LIST_PAGE_WORDS.search(label) or "page=" in query or re.search(r"/page/\d+", path):
+            kind = "分页"
+        elif _LIST_DATE_LABEL.search(label) or re.search(r"/20\d{2}[/-]?\d{2}/", path):
+            kind = "条目"
+        else:
+            continue
+        if url in seen:
+            continue
+        seen.add(url)
+        rows.append(
+            {"url": url, "text": label[:60] or url.rsplit("/", 1)[-1][:50], "kind": kind}
+        )
+    return rows[:limit]
+
+
 # 页面内容图：按 URL 路径/alt 的结构特征打分，不依赖任何站点词表或题目实体。
 # 图标、头像、banner、追踪像素、分享按钮这类装饰图一律排除，只留可能承载信息的内容图。
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".avif", ".svg")
@@ -926,6 +970,7 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
     title = ""
     doc_links: list[dict] = []
     page_images: list[dict] = []
+    list_links: list[dict] = []
     try:
         if "json" in content_type:
             data = json.loads(_decode(raw, response.encoding))
@@ -936,6 +981,7 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
             title, text = _extract_html(markup)
             doc_links = _doc_links(markup, response.url, focus)
             page_images = _page_images(markup, response.url, focus)
+            list_links = _list_links(markup, response.url)
         else:
             text = _collapse(_decode(raw, response.encoding))
     except Exception as exc:
@@ -983,6 +1029,7 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
         "text": visible,
         "doc_links": doc_links,
         "page_images": page_images,
+        "list_links": list_links,
         "elapsed_ms": int((time.perf_counter() - started) * 1000),
     }
 

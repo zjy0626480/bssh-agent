@@ -64,7 +64,10 @@ DEFAULT_SYSTEM = """你是一个联网检索助手，可以调用工具查资料
 9. 问「多少条/哪些通知/榜单/互动榜」时，打开列表页按日期逐条计数，有分页就继续，
    不要用搜索摘要里的一条当全部；题干指定的官网/频道优先用 site: 或站内搜索定位原文。
 10. 若抓取结果列出「本页正文图片」，且题目问的是图里数值/标注，必须调用 attach_image 看图；
-    正文没有写出图上数字不代表材料没有，搜索引擎自身的结果页也不是证据。"""
+    正文没有写出图上数字不代表材料没有，搜索引擎自身的结果页也不是证据。
+11. 题干指定官网/主页/频道/账号时，搜索摘要、百科词条和同名品牌页面都不算证据：
+    必须直接打开那个主页或频道页再答。页面是 JS 渲染时，试移动版地址、抓取结果里
+    给出的公开接口或列表链接；主页标注的字段以打开后的页面为准，不要用二手简介代替。"""
 
 
 # 缺口自检：答案成形前先确认题干每一项都拿到了具体值
@@ -132,7 +135,9 @@ SYNTH_SYSTEM = """你是检索结果的汇总员。用户会给你题干和已�
    列示，科目名可能有不同译法，如 expenses/expenditure、revenue/turnover、profit/loss），
    优先与题干科目同名、同一期间（本期/上期两列取题干期间那一列）的原值；新闻稿口径、
    经调整口径、非 IFRS 口径与报表原值不同时，以报表原值为准；原文以「千」为单位时
-   按题干单位换算。不要因为搜索摘要里没有这个数就回答「未披露」。"""
+   按题干单位换算。不要因为搜索摘要里没有这个数就回答「未披露」。
+13. 只输出字段值本身。不写「材料不足 / 需要进一步核对 / 无法抄录 / 根据搜索结果」这类
+    过程说明，不解释为什么没找到，也不复述题干；材料不完整时只给材料里最接近的候选值。"""
 
 
 def compose_material(evidence: list[str], limit: int = 9000) -> str:
@@ -167,6 +172,31 @@ def compose_material(evidence: list[str], limit: int = 9000) -> str:
         if budget <= 200:
             break
     return "\n\n".join(pieces)
+
+
+def _fallback_from_evidence(query: str, evidence: list[str]) -> str:
+    """汇总模型连续返回空时的最后兜底：从正文里挑一句带具体值的候选。
+
+    只从已经抓到的材料里取，不生成新事实；优先带日期/数字、且含题干字段词的行。
+    """
+    if not evidence:
+        return ""
+    terms = [word for word in re.findall(r"[\u4e00-\u9fff]{2,4}|[A-Za-z]{3,}", query or "")]
+    best = ""
+    best_score = 0
+    for item in reversed(evidence):
+        if not item.startswith(("[web_fetch", "[补充页面", "[补充文件", "[强制检索")):
+            continue
+        for line in item.splitlines():
+            line = line.strip(" ·-—\t")
+            if not (8 <= len(line) <= 120):
+                continue
+            if not re.search(r"\d", line):
+                continue
+            score = sum(1 for term in terms if term in line)
+            if score > best_score:
+                best, best_score = line, score
+    return best[:120]
 
 
 def synth_answer(
@@ -984,6 +1014,25 @@ class Agent:
             if evidence
             else ""
         )
+        if not final_text and evidence:
+            # 汇总模型偶发空返回（长材料/图题）：换一份更短的材料再试一次，
+            # 仍空就从已抓到的正文里取一句带具体值的候选，不生成新事实。
+            short = compose_material(evidence[-4:], limit=3200)
+            try:
+                final_text = self._synth(
+                    query,
+                    [short] if short else evidence,
+                    own_answer,
+                    context.images,
+                    min(remain, 20.0) if remain is not None else 20.0,
+                    extra=synth_notes,
+                )
+            except Exception:
+                final_text = ""
+            if not final_text:
+                final_text = _fallback_from_evidence(query, evidence)
+                if final_text:
+                    trace.counters["synth_fallback"] = 1
         if not final_text:
             final_text = own_answer
 
