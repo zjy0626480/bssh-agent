@@ -369,6 +369,28 @@ def expand_queries(query: str) -> list[str]:
     return variants[:3]
 
 
+# 列表统计题：搜索摘要永远只能看到一两条，必须找到列表/归档页并按日期逐条数。
+# 只按问句形状触发，不含站点名或答案。
+_LIST_TASK_RE = re.compile(
+    r"统计|共\s*\d*\s*多少条|多少条|哪些.*通知|列出|列表|目录下|发布.*期间|"
+    r"互动榜|榜单|排行榜|排名第一|粉丝榜",
+    re.I,
+)
+# 图内数据题：数字/标注只在图片里，正文抓取再多次也读不到，必须走看图工具。
+_IMAGE_TASK_RE = re.compile(
+    r"示意图|折线图|曲线图|柱状图|图表|图中|图上|图片中|截图|插图|图中.*数据|图像",
+    re.I,
+)
+
+
+def _wants_list_task(query: str) -> bool:
+    return bool(_LIST_TASK_RE.search(query or ""))
+
+
+def _wants_image_task(query: str) -> bool:
+    return bool(_IMAGE_TASK_RE.search(query or ""))
+
+
 def plan_directions(query: str, original: str = "") -> list[tuple[str, str]]:
     """把一次检索拆成 3-5 个并行的「方向子任务」（总分总架构）。
 
@@ -424,12 +446,24 @@ def plan_directions(query: str, original: str = "") -> list[tuple[str, str]]:
     if 6 <= len(orig_text):
         add("原题", orig_text[:80])
 
+    # 题型专用方向：列表统计题要命中列表/归档页，图内数据题要命中带图的原文页。
+    # 两者都只替代原来的「主体」方向，不增加并行路数、不多烧检索额度。
+    specialized = False
+    search_text = f"{query} {original}"
+    if _wants_list_task(search_text) and cleaned:
+        add("列表", _clean(f"{cleaned} 列表 通知"))
+        specialized = True
+    elif _wants_image_task(search_text) and cleaned:
+        add("图注", _clean(f"{cleaned} 图片 图注"))
+        specialized = True
+
     # 主体方向：只搜实体名本身。中文引擎对带属性词的长查询容易退化，
     # 短实体名往往一击命中（纯通用规律，与具体题目无关）。
-    for name in _candidates(cleaned or query)[:2]:
-        if len(name) >= 2:
-            add("主体", name)
-            break
+    if not specialized:
+        for name in _candidates(cleaned or query)[:2]:
+            if len(name) >= 2:
+                add("主体", name)
+                break
 
     # 快照型题多留两个方向给邻近日期，其余题维持原来的 5 路上限（不额外烧额度）
     return directions[:7 if wants_snapshot(query) else 5]
@@ -663,6 +697,34 @@ def _host(url: str) -> str:
     except ValueError:
         return ""
     return host[4:] if host.startswith("www.") else host
+
+
+# 搜索引擎自己的结果页不是证据：抓取它只能拿到「在 X 中搜索 Y」的壳子。
+# 这类链接经常混进 site: 检索结果，模型一打开就以为拿到了官方页面，
+# 实际只是另一个搜索框。这里按域名 + URL 形状统一剔除，与具体题目无关。
+_SEARCH_RESULT_HOSTS = {
+    "bing.com", "cn.bing.com", "google.com", "www.google.com",
+    "baidu.com", "duckduckgo.com", "html.duckduckgo.com", "sogou.com",
+    "so.com", "search.brave.com", "search.yahoo.com", "yandex.com",
+}
+
+
+def _is_search_result_page(url: str) -> bool:
+    try:
+        parsed = urlparse(url or "")
+    except ValueError:
+        return False
+    host = _host(url)
+    if host not in _SEARCH_RESULT_HOSTS:
+        return False
+    path = (parsed.path or "").lower()
+    query = (parsed.query or "").lower()
+    return (
+        path.startswith("/search")
+        or path in {"/s", "/results", "/web"}
+        or "q=" in query
+        or "query=" in query
+    )
 
 
 def _unwrap_bing(href: str) -> str:
@@ -1256,7 +1318,7 @@ def _authority_followup(
     fresh: list[dict] = []
     for item in items or []:
         url = item.get("url") or ""
-        if not url:
+        if not url or _is_search_result_page(url):
             continue
         if not is_authority_host((urlparse(url).netloc or "").lower()):
             continue
@@ -1586,6 +1648,8 @@ def fuse(
             ) < MIN_SNIPPET_CHARS:
                 continue
             url = (item.get("url") or "").strip()
+            if _is_search_result_page(url):
+                continue
             key = _normalise_url(url) if url else _clean(item.get("title", "")).lower()
             if not key:
                 continue

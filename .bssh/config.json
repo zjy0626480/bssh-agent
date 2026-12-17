@@ -18,6 +18,7 @@
       "get_time",
       "web_search",
       "web_fetch",
+      "attach_image",
       "hk_disclosure",
       "web_archive"
     ]

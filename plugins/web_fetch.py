@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import re
+
 from core.types import ToolResult, ToolSpec
 
 from . import fetch_impl
@@ -13,6 +15,36 @@ NAME = "web_fetch"
 _SETTINGS: dict = {}
 # 单次抓取回填给模型的正文上限（字符）；原生正文仍完整保存在 data.page.text
 CONTENT_LIMIT = 3000
+
+# 图内数据题：正文再长也读不到折线/标注，必须让模型看到页内图片。
+_IMAGE_Q_RE = re.compile(
+    r"示意图|折线图|曲线图|柱状图|图表|图中|图上|图片中|截图|插图|图像", re.I
+)
+# 列表统计题：答案来自列表页逐条计数，不是某一条新闻的摘要。
+_LIST_Q_RE = re.compile(
+    r"统计|共\s*\d*\s*多少条|多少条|哪些.*通知|列表|目录下|发布.*期间|"
+    r"互动榜|榜单|排行榜|排名第一|粉丝榜",
+    re.I,
+)
+_DATE_RE = re.compile(r"(20\d{2})[-/年.](\d{1,2})")
+
+
+def _wants_image(query: str) -> bool:
+    return bool(_IMAGE_Q_RE.search(query or ""))
+
+
+def _wants_list(query: str) -> bool:
+    return bool(_LIST_Q_RE.search(query or ""))
+
+
+def _looks_like_list_page(page: dict) -> bool:
+    text = page.get("text") or ""
+    url = page.get("url") or ""
+    if len(_DATE_RE.findall(text)) >= 2:
+        return True
+    if "/list" in url.lower() or "下一页" in text or "尾页" in text:
+        return True
+    return False
 
 
 def setup(settings: dict) -> None:
@@ -71,13 +103,29 @@ def _handle(args: dict, ctx) -> ToolResult:
         body = f"{body}\n\n本页链到的原始文件（要具体数字/条款就直接 web_fetch 这些地址）：\n{rows}"
     # 题干只给网址、要问「这张图讲了什么」时，图在页面里而不在题干里。
     # 把正文配图地址回填给模型，模型再用 attach_image 读图就能走通完整链路。
+    query = getattr(ctx, "query", "") or ""
     images = page.get("page_images") or []
     if images:
+        image_limit = 8 if _wants_image(query) else 4
         rows = "\n".join(
             f"{index}. {item.get('alt') or '正文配图'} → {item.get('url')}"
-            for index, item in enumerate(images[:4], 1)
+            for index, item in enumerate(images[:image_limit], 1)
         )
-        body = f"{body}\n\n本页正文图片（问题问到图里内容时用 attach_image 读这些地址再回答）：\n{rows}"
+        if _wants_image(query):
+            hint = (
+                "本页正文图片（本题答案依赖图内数值/标注，必须先用 attach_image 读这些图片再作答；"
+                "只读正文不算核过图）："
+            )
+        else:
+            hint = "本页正文图片（问题问到图里内容时用 attach_image 读这些地址再回答）："
+        body = f"{body}\n\n{hint}\n{rows}"
+
+    if _wants_list(query) and _looks_like_list_page(page):
+        body = (
+            f"{body}\n\n这是列表/归档页钩子：不要只答第一条或凭搜索摘要计数。"
+            "按题干日期区间逐条核对标题和日期，有「下一页/页码」就继续抓取后续页，"
+            "最后只返回符合区间和栏目条件的条数或条目。"
+        )
     return ToolResult(ok=True, content=f"{header}\n{page.get('url')}\n\n{body}", data={"page": page})
 
 

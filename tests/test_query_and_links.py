@@ -395,6 +395,60 @@ check(
     str(snaps),
 )
 
+# ---------------------------------------------------------------- 11. v2 Trace 驱动的通用加固
+LIST_Q = "进入某学院官方网站，统计该学院在 2024 年 8 月 1 日至 2024 年 9 月 30 日期间共发布了多少条本科生通知？"
+IMG_Q = "博客里的折线图对比两条曲线，前 10 个 epoch 中哪几个整数 epoch 曲线 A 高于曲线 B？"
+
+check("识别列表统计题", search_impl._wants_list_task(LIST_Q), LIST_Q)
+check("识别图内数据题", search_impl._wants_image_task(IMG_Q), IMG_Q)
+list_dirs = search_impl.plan_directions(LIST_Q, LIST_Q)
+img_dirs = search_impl.plan_directions(IMG_Q, IMG_Q)
+check("列表题方向含列表页", any(label == "列表" for label, _q in list_dirs), str(list_dirs))
+check("图题方向含图片线索", any(label == "图注" for label, _q in img_dirs), str(img_dirs))
+check("列表题方向不额外烧额度", len(list_dirs) <= 5, str(len(list_dirs)))
+check("图题方向不额外烧额度", len(img_dirs) <= 5, str(len(img_dirs)))
+
+check(
+    "搜索引擎结果页被识别为非证据",
+    search_impl._is_search_result_page("https://cn.bing.com/search?q=site%3Aexample.edu.cn+%E6%96%B9"),
+    "",
+)
+check(
+    "普通站内列表页不被误伤",
+    not search_impl._is_search_result_page("https://www2.example.edu.cn/cs/22291/list.htm"),
+    "",
+)
+
+check("列表题汇总追加列表口径", "列表口径" in agent_mod._synth_notes(LIST_Q), "")
+check("图题汇总追加图内口径", "图内口径" in agent_mod._synth_notes(IMG_Q), "")
+
+import json  # noqa: E402
+
+cfg = json.loads((ROOT / ".bssh" / "config.json").read_text(encoding="utf-8"))
+check("评测工具放开 attach_image", "attach_image" in (cfg.get("agent", {}).get("tools") or []), str(cfg.get("agent", {}).get("tools")))
+
+img_ctx = _Ctx()
+img_ctx.query = IMG_Q
+try:
+    fetch_impl.fetch = lambda *a, **k: fake_page
+    wf_img = web_fetch_mod._handle({"url": fake_page["url"]}, img_ctx)
+finally:
+    fetch_impl.fetch = _orig_fetch
+check("图题 web_fetch 明确要求先看图", "必须先用 attach_image" in wf_img.content, wf_img.content[-200:])
+
+list_ctx = _Ctx()
+list_ctx.query = LIST_Q
+list_page = dict(fake_page)
+list_page["text"] = "本科生通知\n2024-08-12 第一条通知\n2024-09-27 第二条通知\n下一页"
+list_page["url"] = "https://www2.example.edu.cn/cs/22291/list.htm"
+list_page["page_images"] = []
+try:
+    fetch_impl.fetch = lambda *a, **k: list_page
+    wf_list = web_fetch_mod._handle({"url": list_page["url"]}, list_ctx)
+finally:
+    fetch_impl.fetch = _orig_fetch
+check("列表页 web_fetch 追加逐条计数钩子", "这是列表/归档页钩子" in wf_list.content, wf_list.content[-200:])
+
 # ---------------------------------------------------------------- 汇总
 passed = sum(1 for _name, ok, _detail in results if ok)
 for name, ok, detail in results:

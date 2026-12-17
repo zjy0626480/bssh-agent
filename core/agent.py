@@ -18,6 +18,16 @@ from .registry import Registry
 from .trace import Trace
 from .types import EventBus, ToolContext
 
+# 图内数据题：结论来自页面配图上的数字/标注，正文抓取不能替代看图。
+_IMAGE_DEPENDENT_RE = re.compile(
+    r"示意图|折线图|曲线图|柱状图|图表|图中|图上|图片中|截图|插图|图像", re.I
+)
+_LIST_DEPENDENT_RE = re.compile(
+    r"统计|共\s*\d*\s*多少条|多少条|哪些.*通知|列表|目录下|发布.*期间|"
+    r"互动榜|榜单|排行榜|排名第一|粉丝榜",
+    re.I,
+)
+
 DEFAULT_SYSTEM = """你是一个联网检索助手，可以调用工具查资料后再回答。
 
 规则：
@@ -50,7 +60,11 @@ DEFAULT_SYSTEM = """你是一个联网检索助手，可以调用工具查资料
 7. 不要输出 URL 列表，来源由程序统一附加。
 8. 问「最早提出者/首创者/出处」时，要专门查「最早提出」「原始出处/首发」并比较来源日期：
    以时间最早的一手来源（原帖、原视频、首发报道）中明确点名的人为准，曝光高、自称头衔或只是
-   转述推广的人不算提出者；先认准提出者本人，再按其本人资料回答学历/身份等字段。"""
+   转述推广的人不算提出者；先认准提出者本人，再按其本人资料回答学历/身份等字段。
+9. 问「多少条/哪些通知/榜单/互动榜」时，打开列表页按日期逐条计数，有分页就继续，
+   不要用搜索摘要里的一条当全部；题干指定的官网/频道优先用 site: 或站内搜索定位原文。
+10. 若抓取结果列出「本页正文图片」，且题目问的是图里数值/标注，必须调用 attach_image 看图；
+    正文没有写出图上数字不代表材料没有，搜索引擎自身的结果页也不是证据。"""
 
 
 # 缺口自检：答案成形前先确认题干每一项都拿到了具体值
@@ -454,6 +468,17 @@ def _synth_notes(query: str) -> str:
             "同一行有本期与上期两列时取题干期间那一列；报表原值优先于新闻稿口径与经调整口径。"
             "原始表格里已有数值时，不要因为搜索摘要没写就回答「未披露」。"
         )
+    if _IMAGE_DEPENDENT_RE.search(text):
+        notes.append(
+            "【图内口径】题干问示意图/折线图/截图里的数据时，以图上标注为准；"
+            "正文只描述图的背景不等于读到了数值。逐张核对已附的图片，按题干点名的数据项作答，"
+            "不要因为正文没写就说「未提及」。"
+        )
+    if _LIST_DEPENDENT_RE.search(text):
+        notes.append(
+            "【列表口径】题干问一段时期共多少条、榜单第几或哪些通知时，按列表页的标题和日期逐条计数；"
+            "搜索摘要只出现一条不能代表全期只有一条，有多个栏目或分页时按题干限定条件筛选后再计数。"
+        )
     if _wants_snapshot(text):
         notes.append(
             "【时点口径】题干问的是「截至某日」的快照值，不是当前实时值：页面现在显示的数可能已经变化。"
@@ -659,6 +684,8 @@ class Agent:
         own_answer = ""
         evidence: list[str] = [f"[预检索答案]\n{seed}"] if seed else []
         seen_calls: dict[str, str] = {}
+        page_image_urls: list[str] = []
+        called_image_tool = False
         nudged = False
         sources: list[dict] = []
         usage_total = {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0}
@@ -818,6 +845,14 @@ class Agent:
                 result = self.registry.call(name, args, context)
                 calls_made += 1
                 seen_calls[signature] = name
+                if name == "attach_image":
+                    called_image_tool = True
+                if name == "web_fetch" and result.ok:
+                    page_data = ((getattr(result, "data", None) or {}).get("page") or {})
+                    for image in page_data.get("page_images") or []:
+                        url = image.get("url") if isinstance(image, dict) else image
+                        if isinstance(url, str) and url and url not in page_image_urls:
+                            page_image_urls.append(url)
                 summary, found = tool_summary(name, result)
                 if result.ok:
                     sources.extend(found)
@@ -899,6 +934,32 @@ class Agent:
                         summary="失败",
                     )
             calls_made += 1
+
+        # 图内数据兜底：模型没调用看图工具，但 web_fetch 已经列出了页内配图时，
+        # 把图片直接交给汇总模型。只按「题干是否依赖图 + 工具是否返回过页内图」触发，
+        # 不针对任何题目/站点写死，也不重复把同一张图塞进上下文。
+        if (
+            page_image_urls
+            and not called_image_tool
+            and _IMAGE_DEPENDENT_RE.search(query or "")
+        ):
+            added = 0
+            for url in page_image_urls[:3]:
+                if url not in context.images:
+                    context.images.append(url)
+                    added += 1
+            if added:
+                trace.counters["forced_page_image"] = added
+                evidence.append(
+                    "[页内图片兜底] 本题依赖图内数值，已把抓取到的正文配图交给汇总模型逐图核对。"
+                )
+                bus.emit(
+                    "tool",
+                    "ok",
+                    f"汇总前补入 {added} 张页内图片",
+                    name="attach_image",
+                    summary="图内数据兜底",
+                )
 
         # 缺口自检：题干问了三项只查到两项时，定向补一轮再汇总
         if evidence and (not deadline or deadline - time.monotonic() > 40):
