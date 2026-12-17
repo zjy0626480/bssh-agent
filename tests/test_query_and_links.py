@@ -112,6 +112,10 @@ fin_dirs = search_impl.plan_directions(FIN_Q)
 fin_labels = [label for label, _q in fin_dirs]
 check("文件型问句产出原始文件方向", "原始文件" in fin_labels, str(fin_labels))
 check("方向内查询不重复", len({q for _l, q in dirs}) == len(dirs), str(dirs))
+dirs_full = search_impl.plan_directions("北京中轴线 名录编号", original="请根据索引图找到世界遗产中心页面，查出该项目的名录编号")
+full_labels = [label for label, _q in dirs_full]
+check("带题干整句时产出原题方向", "原题" in full_labels, str(full_labels))
+check("带题干后方向总数不超过 5", len(dirs_full) <= 5, str(dirs_full))
 
 from plugins import web_search as web_search_mod  # noqa: E402
 
@@ -138,9 +142,25 @@ check("命中后连续空手计数归零", s3 == 0 and r3 is False, str((s3, r3)
 
 # ---------------------------------------------------------------- 8. 答案侧规则
 check("该有数字却没数字判为弱答案", agent_mod._weak_answer("材料中没有相关内容", "数量是多少"), "")
+check("「未给出」也判为弱答案", agent_mod._weak_answer("材料未给出具体金额", "金额是多少"), "")
 check("有数字的答案不算弱", not agent_mod._weak_answer("共 21,477 个", "回答数是多少"), "")
 check("非数值题不因缺数字判弱", not agent_mod._weak_answer("某大学大一学生", "提出者是谁"), "")
 check("数值意图识别", agent_mod._wants_number("共有多少项") and not agent_mod._wants_number("他是谁"), "")
+check(
+    "材料里没有的数字被判为未落地",
+    agent_mod._ungrounded_numbers("名录编号1712", "该项目名录编号为 1714") == ["1712"],
+    str(agent_mod._ungrounded_numbers("名录编号1712", "该项目名录编号为 1714")),
+)
+check(
+    "材料里出现过的数字通过校验",
+    agent_mod._ungrounded_numbers("名录编号 1,714", "编号：1714，列入年份2024") == [],
+    "",
+)
+check(
+    "两千以内的短数字不做硬校验",
+    agent_mod._ungrounded_numbers("共 3 项", "材料没写数量") == [],
+    "",
+)
 
 import index  # noqa: E402
 
@@ -167,6 +187,41 @@ material = agent_mod.compose_material(
 )
 check("最近抓到的原始文件排在最前", material.startswith("[补充文件"), material[:40])
 check("早期正文仍在材料里", "早期正文" in material, "")
+
+# ---------------------------------------------------------------- 9. 英文/繁体 PDF 定位与财务查询变体
+focus_keys = fetch_impl.expand_focus_terms("上市开支")
+check("中文科目展开出英文短语", "listing expenses" in focus_keys and "expenses" in focus_keys, str(focus_keys))
+
+EN_PDF = (
+    "Annual Report 2025\n"
+    + "x" * 2600
+    + "\nConsolidated statement\nListing expenses 5,733 2,943\nRevenue 30.4 million\n"
+    + "y" * 2600
+)
+window = fetch_impl._focus_window(EN_PDF, "上市开支", 1200)
+check("英文 PDF 用中文关键词也能定位命中段", "Listing expenses" in window and "5,733" in window, window[:160])
+lower_window = fetch_impl._focus_window(EN_PDF, "listing expenses", 1200)
+check("PDF 定位忽略大小写", "Listing expenses" in lower_window and "5,733" in lower_window, lower_window[:160])
+check("无关时保留开头节选", fetch_impl._focus_window(EN_PDF, "完全无关词", 100) == EN_PDF[:100], "")
+
+fin_variants = search_impl.expand_queries(FIN_Q)
+check("财务问句生成英文变体", any("interim results" in item and "expenses" in item for item in fin_variants), str(fin_variants))
+check("财务问句保留原始文件方向", any("filetype:pdf" in item for item in fin_variants), str(fin_variants))
+trad = search_impl._traditional_fin_query("某公司 2026 年中期业绩 上市开支 营收")
+check("繁体科目词改写", "業績" in trad and "開支" in trad and "營收" in trad, trad)
+check("英文财务查询含术语", "interim results" in search_impl._english_fin_query(FIN_Q), search_impl._english_fin_query(FIN_Q))
+notes_attr = agent_mod._synth_notes("XX 这个观点最早提出者的学历")
+check("最早提出类问句追加溯源口径", "【溯源要求】" in notes_attr, notes_attr[:60])
+notes_fin = agent_mod._synth_notes("某公司 2026 年中期业绩 营业收入是多少")
+check("财报类问句追加报表口径", "【财报口径】" in notes_fin, notes_fin[:60])
+check("普通问句不追加定向口径", agent_mod._synth_notes("某电影是哪年上映的") == "", "")
+fin_keys = agent_mod._fin_keywords("某公司 2026 年中期业绩当中，上市开支是多少美元？")
+check("预取关键词保留复合科目名", "上市开支" in fin_keys and "中期业绩" in fin_keys, fin_keys)
+check(
+    "预取公司名取英文主体",
+    agent_mod._company_guess("minimax 2026 年中期业绩当中，上市开支是多少美元？") == "minimax",
+    agent_mod._company_guess("minimax 2026 年中期业绩当中，上市开支是多少美元？"),
+)
 
 # ---------------------------------------------------------------- 汇总
 passed = sum(1 for _name, ok, _detail in results if ok)

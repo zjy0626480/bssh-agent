@@ -300,8 +300,8 @@ def expand_queries(query: str) -> list[str]:
     return variants[:3]
 
 
-def plan_directions(query: str) -> list[tuple[str, str]]:
-    """把一次检索拆成 3-4 个并行的「方向子任务」（总分总架构）。
+def plan_directions(query: str, original: str = "") -> list[tuple[str, str]]:
+    """把一次检索拆成 3-5 个并行的「方向子任务」（总分总架构）。
 
     主流程把题干拆成多个方向，各方向独立并行检索；某个方向空手就整条丢弃，
     最后统一 RRF 融合成一份结果——和「多个子代理并行爬、爬不到就放弃该子代理、
@@ -309,8 +309,6 @@ def plan_directions(query: str) -> list[tuple[str, str]]:
     不预置答案路径），所以对随机下发的题目都成立。
     """
     base = expand_queries(query)
-    if not base:
-        return []
     cleaned = keyword_query(query)
     anchor = asof_anchor(query)
     stamp = ""
@@ -334,6 +332,8 @@ def plan_directions(query: str) -> list[tuple[str, str]]:
             label = "原句"
         elif "filetype:pdf" in item.lower():
             label = "原始文件"
+        elif any(mark in item for mark in ("提出者", "原始出处", "首发")):
+            label = "溯源"
         elif stamp and stamp in item:
             label = "时点"
         elif cleaned and item == cleaned:
@@ -342,6 +342,14 @@ def plan_directions(query: str) -> list[tuple[str, str]]:
             label = "变体"
         add(label, item)
 
+    # 原题方向：把题干整句（去图片/链接）也当一路独立检索。
+    # 不同引擎偏好不同：有的吃短关键词，有的吃自然问句（实测长问句对部分后端召回更全）。
+    orig_text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", original or "")
+    orig_text = re.sub(r"https?://\S+", " ", orig_text)
+    orig_text = " ".join(orig_text.split()).strip(" ，。；：、,.!！?？")
+    if 6 <= len(orig_text):
+        add("原题", orig_text[:80])
+
     # 主体方向：只搜实体名本身。中文引擎对带属性词的长查询容易退化，
     # 短实体名往往一击命中（纯通用规律，与具体题目无关）。
     for name in _candidates(cleaned or query)[:2]:
@@ -349,7 +357,112 @@ def plan_directions(query: str) -> list[tuple[str, str]]:
             add("主体", name)
             break
 
-    return directions[:4]
+    return directions[:5]
+
+
+# 财务问句的中英/简繁术语对照：港股与外资公司的公告、财报原文多是英文或繁体，
+# 中文查询直接检索容易只命中新闻稿。这里只按通用财务术语改写查询，不含题目实体。
+FIN_WORDS_EN = (
+    ("上市", "listing"),
+    ("招股", "ipo"),
+    ("中期", "interim"),
+    ("年度", "annual"),
+    ("全年", "annual"),
+    ("業績", "results"),
+    ("业绩", "results"),
+    ("報告", "report"),
+    ("报告", "report"),
+    ("年報", "annual report"),
+    ("年报", "annual report"),
+    ("中報", "interim report"),
+    ("中报", "interim report"),
+    ("開支", "expenses"),
+    ("开支", "expenses"),
+    ("費用", "expenses"),
+    ("费用", "expenses"),
+    ("支出", "expenses"),
+    ("營業收入", "revenue"),
+    ("营业收入", "revenue"),
+    ("營收", "revenue"),
+    ("营收", "revenue"),
+    ("收入", "revenue"),
+    ("淨利潤", "net profit"),
+    ("净利润", "net profit"),
+    ("利潤", "profit"),
+    ("利润", "profit"),
+    ("毛利", "gross profit"),
+    ("虧損", "loss"),
+    ("亏损", "loss"),
+    ("成本", "cost"),
+    ("研發", "research and development"),
+    ("研发", "research and development"),
+    ("銷售", "sales"),
+    ("销售", "sales"),
+)
+
+FIN_WORDS_TRAD = (
+    ("营业收入", "營業收入"),
+    ("净利润", "淨利潤"),
+    ("开支", "開支"),
+    ("费用", "費用"),
+    ("业绩", "業績"),
+    ("年报", "年報"),
+    ("中报", "中報"),
+    ("营收", "營收"),
+    ("利润", "利潤"),
+    ("亏损", "虧損"),
+    ("研发", "研發"),
+    ("销售", "銷售"),
+    ("报告", "報告"),
+)
+
+
+def _english_fin_query(text: str) -> str:
+    """把中文财务问句改写成英文术语查询（供国际索引/英文公告命中）。
+
+    英文/数字主体原样保留，中文实体候选带一个，科目词按出现顺序翻译并拼成
+    连续短语（如 interim results、listing expenses），年份也保留。
+    """
+    pieces: list[str] = []
+    for token in re.findall(r"[A-Za-z][A-Za-z0-9.+-]{1,}", text or ""):
+        if token.lower() not in {item.lower() for item in pieces}:
+            pieces.append(token)
+    cleaned = keyword_query(text)
+    for name in _candidates(cleaned or text)[:1]:
+        if len(name) >= 2 and not re.search(r"[A-Za-z]", name) and name not in pieces:
+            pieces.append(name)
+    hits: list[tuple[int, str, str]] = []
+    for zh, en in FIN_WORDS_EN:
+        pos = text.find(zh)
+        if pos >= 0:
+            hits.append((pos, zh, en))
+    hits.sort(key=lambda item: (item[0], -len(item[1])))
+    kept: list[tuple[int, str, str]] = []
+    for pos, zh, en in hits:
+        end = pos + len(zh)
+        if any(
+            pos >= other_pos and end <= other_pos + len(other_zh)
+            for other_pos, other_zh, _e in kept
+        ):
+            continue
+        kept.append((pos, zh, en))
+    translated: list[str] = []
+    for _pos, _zh, en in kept:
+        if en not in translated:
+            translated.append(en)
+    year = re.search(r"(20\d{2})", text or "")
+    if year and year.group(1) not in pieces:
+        pieces.append(year.group(1))
+    pieces.extend(translated)
+    return _clean(" ".join(pieces))
+
+
+def _traditional_fin_query(text: str) -> str:
+    """把简体科目词换成繁体写法（港台公告常用繁体列示科目名）。"""
+    result = text or ""
+    for simplified, traditional in FIN_WORDS_TRAD:
+        result = result.replace(simplified, traditional)
+    return _clean(result)
 
 
 def _expand_by_shape(query: str) -> list[str]:
@@ -373,7 +486,24 @@ def _expand_by_shape(query: str) -> list[str]:
             re.sub(r"是多少|多少|具体|金额|总额|美元|港元|人民币|港币", " ", original)
         ).strip("？?。.！!，, 、")
         if len(core) >= 4:
-            return [original, _clean(f"{core} 公告 年报 中期业绩 filetype:pdf")]
+            variants = [original]
+            # 英文术语变体：港股/外资公司公告原文多为英文，中文关键词常只命中新闻稿
+            english = _english_fin_query(original)
+            if english and all(_clean(english).lower() != _clean(item).lower() for item in variants):
+                variants.append(english)
+            # 繁体变体：港台公告与繁体新闻常用繁体科目名（開支/業績/年報）
+            traditional = _traditional_fin_query(original)
+            if traditional and all(
+                _clean(traditional).lower() != _clean(item).lower() for item in variants
+            ):
+                variants.append(traditional)
+            pdf_variant = _clean(f"{core} 公告 年报 中期业绩 filetype:pdf")
+            if all(_clean(pdf_variant).lower() != _clean(item).lower() for item in variants):
+                if len(variants) < 3:
+                    variants.append(pdf_variant)
+                else:
+                    variants[-1] = pdf_variant
+            return variants[:3]
 
     # 「最早/首次提出」类问题：曝光度高的人会挤满结果页，追加一条溯源查询
     # （「… 提出者 是谁」），把首发报道和采访捞出来。
@@ -1062,13 +1192,23 @@ def _authority_followup(
 def _merge_variants(
     raw: dict[str, dict[str, list[dict]]], chosen: list[str], queries: list[str]
 ) -> dict[str, list[dict]]:
-    """按查询变体顺序合并同一后端的结果，同 URL 只留第一次出现的那条。"""
+    """合并同一后端多个方向的检索结果，按「各方向轮询」而不是「一个方向占满」。
+
+    方向之间是并列的子代理：如果按方向顺序拼接，排后面的方向（如原题自然问句）
+    即使第 1 条就是答案页，也会被排在第 10 条之外，融合时根本进不了前几名。
+    这里改成每个方向各取第 1 条、各取第 2 条……轮流排队，同 URL 只留第一次出现。
+    """
     ranked: dict[str, list[dict]] = {}
     for name in chosen:
+        per_query = [list(raw.get(name, {}).get(q, [])) for q in queries]
         bucket: list[dict] = []
         seen_urls: set[str] = set()
-        for q in queries:
-            for row in raw.get(name, {}).get(q, []):
+        longest = max((len(items) for items in per_query), default=0)
+        for rank in range(longest):
+            for items in per_query:
+                if rank >= len(items):
+                    continue
+                row = items[rank]
                 key = _normalise_url(row.get("url", ""))
                 if not key or key in seen_urls:
                     continue
@@ -1161,6 +1301,7 @@ def search(
     backends=None,
     timeout: float = 12.0,
     use_cache: bool = True,
+    original: str = "",
 ) -> dict:
     """并行请求所有后端（含查询扩展变体），返回融合后的结果和后端报告。"""
     query = (query or "").strip()
@@ -1182,10 +1323,10 @@ def search(
     fresh = is_fresh_query(query)
     # 总分总：主流程把题干拆成 3-4 个并行方向（原句/关键词/时点/主体/原始文件），
     # 每个方向像一名子代理各自去查；空手的方向在融合时自动被丢弃，最后汇总去重。
-    directions = plan_directions(query)
+    directions = plan_directions(query, original)
     queries = [item for _label, item in directions] or expand_queries(query)
 
-    cache_key = (query, limit, tuple(chosen), fresh)
+    cache_key = (query, limit, tuple(chosen), fresh, original[:120])
     if use_cache:
         cached = _cache_get(cache_key)
         if cached is not None:

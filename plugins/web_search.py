@@ -77,7 +77,13 @@ def _handle(args: dict, ctx) -> ToolResult:
     backends = args.get("backends") or _SETTINGS.get("backends")
     timeout = float(args.get("timeout") or _SETTINGS.get("timeout") or 12)
 
-    report = search_impl.search(query, limit=limit, backends=backends, timeout=timeout)
+    report = search_impl.search(
+        query,
+        limit=limit,
+        backends=backends,
+        timeout=timeout,
+        original=getattr(ctx, "query", "") or "",
+    )
     streak, repeated = _hook_state(ctx, query, bool(report.get("ok")))
     hook = _route_hint(query, bool(report.get("ok")), streak, repeated)
 

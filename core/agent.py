@@ -31,14 +31,20 @@ DEFAULT_SYSTEM = """你是一个联网检索助手，可以调用工具查资料
    一手来源是交易所披露的公告或年报/中报 PDF。检索词加上「公告」「年报」「中期业绩」「filetype:pdf」，
    抓 PDF 时 focus 传科目名；港台公司公告常写繁体（开支→開支、营业收入→營業收入），简繁都试一遍。
    同一个科目在报表里可能有几种叫法，换个叫法再搜。
-4. 检索词要短：先只搜主体名（人名/机构/作品/公司，2-8 字），再补一两个属性词；整句题干
-   会让分词退化，反而搜不到东西。第一轮没找到就换关键词（简繁/英文/别名/加 site: 限定）
-   或换来源类型再查，不要一次定论，也不要重复同一个查询。工具返回里出现「换条路钩子」时，
+   问港股上市公司的财务科目、业绩或公告原文时，先用 hk_disclosure 工具按公司名/五位代码检索
+   交易所公告并读取命中段落（直接读官方 PDF，不消耗网页搜索额度），再按返回链接 web_fetch 核对完整表格。
+4. 检索词长短都试：先用 2-8 字的主体名/关键词，也可以把题干去掉图片后的自然问句整句检索
+   （不同引擎偏好不同：有的吃短词，有的吃自然长句，工具会把两种方向并行发出去）。
+   第一轮没找到就换关键词（简繁/英文/别名/加 site: 限定）或换来源类型再查，
+   不要一次定论，也不要重复同一个查询。工具返回里出现「换条路钩子」时，
    按提示彻底换一个检索角度（换写法/换主体/换来源类型），不要只改一两个字继续试同一思路。
 5. 题干给了「截至/截止到某日」时，优先用页面或检索摘要里带该日期的数字，并在答案里写明取值时点；
    实时接口和页面上的当前计数是"现在"的值，可能已经晚于题目截止日，不要拿它当答案。
 6. 最终答案必须逐项覆盖题干问到的字段，数值按题干口径换算（材料用「千/万 + 单位」而题干问基础单位时）。
-7. 不要输出 URL 列表，来源由程序统一附加。"""
+7. 不要输出 URL 列表，来源由程序统一附加。
+8. 问「最早提出者/首创者/出处」时，要专门查「最早提出」「原始出处/首发」并比较来源日期：
+   以时间最早的一手来源（原帖、原视频、首发报道）中明确点名的人为准，曝光高、自称头衔或只是
+   转述推广的人不算提出者；先认准提出者本人，再按其本人资料回答学历/身份等字段。"""
 
 
 # 缺口自检：答案成形前先确认题干每一项都拿到了具体值
@@ -89,12 +95,24 @@ SYNTH_SYSTEM = """你是检索结果的汇总员。用户会给你题干和已�
 5. 数字、单位、英文名、符号的拼写与大小写照抄材料原文，不做统一、不做改写。
 6. 题干给了截止时点时，主答案取材料中与该时点相符的静态值；页面或接口的当前实时值
    可能已晚于该时点，不要写进答案。
-7. 「最早的提出者/首创者」类问题：判断谁同时具备题干所述的全部要素，只具备其中一项的
-   不算；以原始出处（首发报道、原帖、原视频）为准，二手转载冲突时取更早、更具体的一方。
-8. 「学历/履历」类问题：只写材料明确出现的学校、学位、年级、身份；材料只给笼统描述
-   （如「在读」「海归」「高材生」）时就照抄该描述，不推断办学层次、不补学校名。
+7. 「最早的提出者/首创者」类问题：判断标准是「谁最早提出整套说法」。必须有一手来源
+   （原帖、原视频、首发报道）明确写明其提出，且时间早于其他人；曝光高、被媒体称为
+   某领域之父/教父/博主的转述者、推广者、自称头衔的人都不算提出者。材料里出现多个
+   人名时，不要把其中某个词的科普者、某领域博主当成整套说法的提出者；只取被明确称为
+   提出者/首创者且来源时间更早的那个人。答案只写该提出者的姓名与题干所问字段，
+   不写他人头衔或平台身份。
+8. 「学历/履历」类问题：只写材料明确出现的学校、学位、年级、身份；材料写了「大一学生」
+   「本科在读」这类身份就原样写出，不要只写「在读」、不要推断学校名。同时问「提出者是谁」时，
+   先把人认对，再写这个人的学历，不能把别人的学历/身份拼到另一个人身上。
 9. 多个来源冲突且无法判断时，取被更多独立来源重复、且更贴合题干限定条件的那个值。
-10. 一句话，控制在 120 字内；不写检索过程、不写链接、不写「根据搜索结果」。"""
+10. 一句话，控制在 120 字内；不写检索过程、不写链接、不写「根据搜索结果」。
+11. 编号、数量、金额等数字必须是材料里实际出现过的值（含同义写法）；材料里没有出现的
+   数字不要凭印象写，改用材料里出现的候选值。
+12. 公司财务科目金额：以交易所公告、年报、中报原文表格的数值为准（公告常用英文或繁体
+   列示，科目名可能有不同译法，如 expenses/expenditure、revenue/turnover、profit/loss），
+   优先与题干科目同名、同一期间（本期/上期两列取题干期间那一列）的原值；新闻稿口径、
+   经调整口径、非 IFRS 口径与报表原值不同时，以报表原值为准；原文以「千」为单位时
+   按题干单位换算。不要因为搜索摘要里没有这个数就回答「未披露」。"""
 
 
 def compose_material(evidence: list[str], limit: int = 9000) -> str:
@@ -139,6 +157,7 @@ def synth_answer(
     images: list[str] | None = None,
     content_builder=None,
     timeout: float = 60.0,
+    extra: str = "",
 ) -> str:
     """把收集到的材料压成最终一句答案（温度 0，尽量确定）。
 
@@ -147,9 +166,12 @@ def synth_answer(
     作为"仅供参考"的旁证传进去，同时明确要求材料与初稿冲突时以材料为准。
 
     images/content_builder：把题干图片一并带给汇总模型，让它自己再看一眼。
+    extra：程序侧的核对提示（例如"答案里的数字在材料里找不到"）。
     """
     material = compose_material(evidence) or "（没有抓到任何材料）"
     user_text = f"题干：{query}\n\n材料：\n{material}"
+    if extra:
+        user_text += f"\n\n{extra}"
     if draft and draft.strip():
         user_text += (
             "\n\n初稿（前几轮模型自己的作答，可能含题干图片里读到的信息，也可能有错；"
@@ -234,12 +256,35 @@ _WANTS_NUMBER_RE = re.compile(
 _WEAK_MARKERS = (
     "未提及", "未披露", "未单独披露", "未公布", "未提供", "未找到", "没有找到", "没有披露",
     "无法确定", "无法获取", "无法确认", "不确定", "暂无", "不详", "材料中没", "材料中没有",
+    "未给出", "未列示", "未单独列示", "未载明", "未载", "未写明", "未明确",
     "not mentioned", "not disclosed", "not available",
 )
 
 
 def _wants_number(query: str) -> bool:
     return bool(_WANTS_NUMBER_RE.search(query or ""))
+
+
+_NUMBER_RE = re.compile(r"(?<![\d.])(\d[\d,]*(?:\.\d+)?)(?![\d])")
+
+
+def _ungrounded_numbers(answer: str, material: str) -> list[str]:
+    """找出答案里出现、但材料全文找不到的数字（多半是编出来的编号/金额）。
+
+    只查 3 位以上的数字（年份、人数、金额、编号），1-2 位的序号/月份不追究。
+    """
+    if not answer or not material:
+        return []
+    hay = material.replace(",", "").replace("，", "")
+    bad: list[str] = []
+    for match in _NUMBER_RE.finditer(answer):
+        raw = match.group(1).replace(",", "")
+        if len(raw.replace(".", "")) < 3:
+            continue
+        if raw in hay:
+            continue
+        bad.append(match.group(1))
+    return list(dict.fromkeys(bad))[:3]
 
 
 def _weak_answer(answer: str, query: str) -> bool:
@@ -304,6 +349,120 @@ def _search_query(query: str, limit: int = 80) -> str:
     return text[:limit].strip()
 
 
+# ---------------------------------------------------------------- 汇总侧定向提示
+# 题干问「最早提出者」或「公司财报科目」时，在汇总结论前补一段通用口径要求；
+# 只按问句形状触发，不含任何具体题目/人名/公司名。
+_ATTRIBUTION_Q_RE = re.compile(
+    r"最早提出|首次提出|最早由谁|最早是谁|首创者|原创者|原始出处|出处是谁|是谁提出"
+)
+_FIN_ITEM_RE = re.compile(
+    r"开支|開支|费用|費用|支出|成本|营收|營收|营业收入|營業收入|收入|净利润|淨利潤"
+    r"|利润|利潤|毛利|亏损|虧損|研发|研發|销售|銷售|现金流|現金流|资产|資產|负债|負債"
+)
+_FIN_DOC_RE = re.compile(
+    r"业绩|業績|年报|年報|中报|中報|季报|季報|公告|财报|財報|上市|招股|港股|港交所|股份代号|股票代码"
+)
+
+# 预取关键词表：只放通用财务/公告词汇（原子词），不含任何题目实体
+_FIN_TERM_LEXICON = (
+    "营业收入", "營業收入", "净利润", "淨利潤", "净亏损", "淨虧損", "毛利", "毛利率",
+    "营收", "營收", "收入", "开支", "開支", "费用", "費用", "支出", "成本", "利润", "利潤",
+    "亏损", "虧損", "研发", "研發", "销售", "銷售", "业绩", "業績", "年报", "年報",
+    "中报", "中報", "季报", "季報", "公告", "现金流", "現金流", "资产", "資產", "负债", "負債",
+)
+
+
+def _synth_notes(query: str) -> str:
+    """汇总阶段追加的通用核对口径（只由问句形状触发，无题目实体）。"""
+    text = query or ""
+    notes: list[str] = []
+    if _ATTRIBUTION_Q_RE.search(text):
+        notes.append(
+            "【溯源要求】题干问最早/首次提出者：以时间最早的一手来源（原帖、原视频、首发报道）"
+            "中明确写为提出者的那个人为准；媒体转载多、自称头衔或只是转述推广的人不算，"
+            "不要把其头衔/平台身份当答项。材料里有多个人名时，先比对来源时间与「最早提出/首创」"
+            "的明确表述，再写该提出者本人的学历等字段。"
+        )
+    if _FIN_ITEM_RE.search(text) and _FIN_DOC_RE.search(text):
+        notes.append(
+            "【财报口径】公司财务科目金额以交易所公告、年报、中报原文表格为准；公告为英文或繁体时"
+            "按对应科目名找数（如 expenses/expenditure、revenue/turnover、profit/loss），"
+            "同一行有本期与上期两列时取题干期间那一列；报表原值优先于新闻稿口径与经调整口径。"
+            "原始表格里已有数值时，不要因为搜索摘要没写就回答「未披露」。"
+        )
+    return "\n".join(notes)
+
+
+def _looks_hk_finance(query: str) -> bool:
+    """问句像不像「公司财报科目/公告」类问题（触发公告原文预取）。"""
+    text = query or ""
+    return bool(_FIN_ITEM_RE.search(text) and _FIN_DOC_RE.search(text))
+
+
+def _company_guess(query: str) -> str:
+    """从问句里猜公司名/代码：五位代码 > 英文名 > 开头的中文名称片段。"""
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", query or "")
+    text = re.sub(r"https?://\S+", " ", text)
+    code = re.search(r"(?<!\d)(\d{5})(?!\d)", text)
+    if code:
+        return code.group(1)
+    for token in re.findall(r"[A-Za-z][A-Za-z0-9.+-]{1,}", text):
+        if token.lower() not in {"pdf", "ir", "hk", "the", "and", "announcement", "report"}:
+            return token[:24]
+    cleaned = text
+    for phrase in ("请帮我查一下", "帮我查一下", "请查一下", "帮我查", "查询一下", "查询", "请问", "查一下", "根据"):
+        cleaned = cleaned.replace(phrase, " ")
+    for run in re.findall(r"[\u4e00-\u9fff]+", cleaned):
+        piece = re.split(
+            r"当年|当中|其中|中期|年度|全年|业绩|業績|年报|年報|中报|中報|季报|季報|公告|财报|財報"
+            r"|营收|营业收入|收入|开支|開支|费用|費用|利润|利潤|亏损|虧損|毛利|成本|是多少|多少",
+            run,
+        )[0].strip()
+        piece = re.sub(r"(股份有限公司|有限责任公司|有限公司|集团|集团股份)$", "", piece)
+        if len(piece) >= 2 and piece not in {"公司", "公司年", "某公司"}:
+            return piece[:16]
+    return ""
+
+
+def _fin_keywords(query: str) -> str:
+    """从问句里抽出通用财务关键词（给公告 PDF 定位段落用）。
+
+    除术语本身外，若前面紧挨着两个非虚词汉字就拼成复合词（「上市+开支」「中期+业绩」），
+    检索/定位时用完整科目名比只用「开支」更准。
+    """
+    text = query or ""
+    stop_chars = set("年的是在和与及当里为等，,。 ")
+    found: list[str] = []
+    for word in _FIN_TERM_LEXICON:
+        start = text.find(word)
+        if start < 0:
+            continue
+        prefix = ""
+        if start >= 2:
+            before = text[start - 2:start]
+            if (
+                all("\u4e00" <= ch <= "\u9fff" for ch in before)
+                and not any(ch in stop_chars for ch in before)
+            ):
+                prefix = before
+        for item in (prefix + word, word):
+            if item and item not in found:
+                found.append(item)
+    kept = [word for word in found if not any(word != other and word in other for other in found)]
+    return " ".join(kept[:4])
+
+
+def _year_hint(query: str) -> int:
+    match = re.search(r"(20\d{2})\s*年", query or "") or re.search(r"(20\d{2})", query or "")
+    if not match:
+        return 0
+    try:
+        year = int(match.group(1))
+    except ValueError:
+        return 0
+    return year if 1990 <= year <= 2100 else 0
+
+
 def unique_sources(items: list[dict], limit: int = 8) -> list[dict]:
     """按 URL 去重，保留前 limit 条，避免同一页面反复抓取后来源列表刷屏。"""
     merged: list[dict] = []
@@ -360,7 +519,15 @@ class Agent:
         built = payload.get("content") if isinstance(payload, dict) else None
         return built if isinstance(built, (list, str)) else text
 
-    def _synth(self, query: str, evidence: list[str], draft: str, images: list[str], remaining: float | None) -> str:
+    def _synth(
+        self,
+        query: str,
+        evidence: list[str],
+        draft: str,
+        images: list[str],
+        remaining: float | None,
+        extra: str = "",
+    ) -> str:
         """统一入口：带初稿、带图、按剩余预算给超时。"""
         timeout = 60.0
         if remaining is not None:
@@ -373,6 +540,7 @@ class Agent:
             images=images,
             content_builder=self._image_content if images else None,
             timeout=timeout,
+            extra=extra,
         )
 
     def ask(
@@ -430,6 +598,57 @@ class Agent:
                     usage_total[key] += int((usage or {}).get(key) or 0)
                 except (TypeError, ValueError):
                     pass
+
+        # 港股公告原文预取：问公司财报科目/公告时，先用公告检索工具直接读交易所 PDF。
+        # 直接读公开披露文件，不经过搜索服务、不消耗搜索额度；匹配不到港股公司就静默跳过。
+        try:
+            tool_names = self.registry.names() if hasattr(self.registry, "names") else []
+        except Exception:
+            tool_names = []
+        if (
+            "hk_disclosure" in tool_names
+            and _looks_hk_finance(query)
+            and (not deadline or deadline - time.monotonic() > 65)
+        ):
+            company_guess = _company_guess(query)
+            if company_guess:
+                fin_keywords = _fin_keywords(query)
+                fin_year = _year_hint(query)
+                prefetch_args = {
+                    "company": company_guess,
+                    "keywords": fin_keywords,
+                    "year": fin_year,
+                }
+                trace.counters["hk_prefetch"] = 1
+                bus.emit(
+                    "tool",
+                    "running",
+                    f"hk_disclosure {company_guess} {fin_keywords}".strip(),
+                    name="hk_disclosure",
+                    arguments=prefetch_args,
+                    summary="财报原文预取",
+                )
+                try:
+                    prefetched = self.registry.call("hk_disclosure", prefetch_args, context)
+                except Exception:
+                    prefetched = None
+                if prefetched is not None and getattr(prefetched, "ok", False):
+                    content = prefetched.content or ""
+                    evidence.append(f"[hk_disclosure {company_guess}]\n{content}")
+                    docs = (prefetched.data or {}).get("documents") or []
+                    sources.extend(
+                        {"title": str(item.get("title") or ""), "url": str(item.get("url") or "")}
+                        for item in docs
+                        if isinstance(item, dict) and item.get("url")
+                    )
+                    bus.emit(
+                        "tool",
+                        "ok",
+                        content[:160],
+                        name="hk_disclosure",
+                        arguments=prefetch_args,
+                        summary="已读公告原文",
+                    )
 
         for round_no in range(1, max_rounds + 1):
             trace.counters["rounds"] = round_no
@@ -627,7 +846,12 @@ class Agent:
 
         # 统一汇总：只喂证据、温度 0，避免多轮上下文把结论带偏
         remain = (deadline - time.monotonic()) if deadline else None
-        final_text = self._synth(query, evidence, own_answer, context.images, remain) if evidence else ""
+        synth_notes = _synth_notes(query)
+        final_text = (
+            self._synth(query, evidence, own_answer, context.images, remain, extra=synth_notes)
+            if evidence
+            else ""
+        )
         if not final_text:
             final_text = own_answer
 
@@ -651,12 +875,39 @@ class Agent:
                         evidence.extend(extra)
                         sources.extend(found)
                         remain = (deadline - time.monotonic()) if deadline else None
-                        retry = self._synth(query, evidence, own_answer, context.images, remain)
+                        retry = self._synth(
+                            query, evidence, own_answer, context.images, remain, extra=synth_notes
+                        )
                         if retry:
                             retry, _ = ground.check(retry, compose_material(evidence), query)
                             if retry:
                                 final_text = retry
                                 trace.counters["ground_retry"] = 1
+
+        # 数字校验：答案里的编号/金额/人数在材料全文里找不到 → 很可能是凭印象写错的数字。
+        # 让汇总模型只依据材料重出一版；新结论里未落地的数字更少才采用。
+        if final_text and evidence and (not deadline or deadline - time.monotonic() > 25):
+            material_all = compose_material(evidence)
+            bad_numbers = _ungrounded_numbers(final_text, material_all)
+            if bad_numbers:
+                trace.counters["number_ungrounded"] = len(bad_numbers)
+                bus.emit("verify", "warn", f"数字未在材料中出现：{'、'.join(bad_numbers)}")
+                note = (
+                    "【数字核对】答案初稿里的这些数字没有在材料原文中出现："
+                    + "、".join(bad_numbers)
+                    + "。请只依据上面的材料重新给结论：不要沿用这些未经材料支持的数字，"
+                    "改用材料里实际出现的候选值；不要用初稿里的这个数字。"
+                )
+                remain = (deadline - time.monotonic()) if deadline else None
+                combined = f"{synth_notes}\n{note}".strip() if synth_notes else note
+                retry = self._synth(
+                    query, evidence, own_answer, context.images, remain, extra=combined
+                )
+                if retry:
+                    retry, _ = ground.check(retry, material_all, query)
+                    if retry and len(_ungrounded_numbers(retry, material_all)) < len(bad_numbers):
+                        final_text = retry
+                        trace.counters["number_retry"] = 1
 
         # 放弃式结论兜底：汇总结论是「未披露 / 无法确定」，或题干要数值而答案里
         # 一个数字都没有时，说明材料没找对，不是事实不存在。再定向补一轮，
@@ -679,7 +930,9 @@ class Agent:
                 evidence.extend(extra)
                 sources.extend(found)
                 remain = (deadline - time.monotonic()) if deadline else None
-                retry = self._synth(query, evidence, own_answer, context.images, remain)
+                retry = self._synth(
+                    query, evidence, own_answer, context.images, remain, extra=synth_notes
+                )
                 if retry:
                     retry, _ = ground.check(retry, compose_material(evidence), query)
                     if retry:

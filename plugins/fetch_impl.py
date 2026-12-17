@@ -323,38 +323,129 @@ def _to_simplified(text: str) -> str:
         return text
 
 
+# 中英/简繁常用财务术语对照：题干用中文问，原始公告/财报往往是英文或繁体，
+# 只按中文字面定位会整篇失配。只做通用术语映射，不含任何题目实体。
+FOCUS_GLOSSARY = (
+    ("上市", "listing"),
+    ("招股", "ipo"),
+    ("中期", "interim"),
+    ("年度", "annual"),
+    ("全年", "annual"),
+    ("業績", "results"),
+    ("业绩", "results"),
+    ("報告", "report"),
+    ("报告", "report"),
+    ("年報", "annual report"),
+    ("年报", "annual report"),
+    ("中報", "interim report"),
+    ("中报", "interim report"),
+    ("開支", "expenses"),
+    ("开支", "expenses"),
+    ("費用", "expenses"),
+    ("费用", "expenses"),
+    ("支出", "expenses"),
+    ("營業收入", "revenue"),
+    ("营业收入", "revenue"),
+    ("營收", "revenue"),
+    ("营收", "revenue"),
+    ("收入", "revenue"),
+    ("淨利潤", "net profit"),
+    ("净利润", "net profit"),
+    ("利潤", "profit"),
+    ("利润", "profit"),
+    ("毛利", "gross profit"),
+    ("虧損", "loss"),
+    ("亏损", "loss"),
+    ("成本", "cost"),
+    ("研發", "research and development"),
+    ("研发", "research and development"),
+    ("銷售", "sales"),
+    ("销售", "sales"),
+    ("資產", "assets"),
+    ("资产", "assets"),
+    ("負債", "liabilities"),
+    ("负债", "liabilities"),
+)
+
+
+def expand_focus_terms(focus: str) -> list[str]:
+    """把 focus 拆成定位词，并补上通用财务术语的英文/繁体写法。
+
+    例如「上市开支」→ 原词 + listing + expenses + 「listing expenses」：
+    英文公告里只有连续短语「Listing expenses」这一行才定位得到，
+    逐词拆开反而会命中一堆无关段落。
+    """
+    raw_keys = [
+        part.strip()
+        for part in re.split(r"[\s,，、;；|/]+", focus or "")
+        if len(part.strip()) >= 2
+    ]
+    keys: list[str] = []
+    for key in raw_keys:
+        lowered = key.lower()
+        if lowered not in keys:
+            keys.append(lowered)
+        hits: list[tuple[int, str]] = []
+        for zh, en in FOCUS_GLOSSARY:
+            start = key.find(zh)
+            if start >= 0:
+                hits.append((start, en))
+        hits.sort(key=lambda item: item[0])
+        words: list[str] = []
+        for _pos, en in hits:
+            if not words or words[-1] != en:
+                words.append(en)
+        for word in words:
+            if word not in keys:
+                keys.append(word)
+        if len(words) >= 2:
+            phrase = " ".join(words)
+            if phrase not in keys:
+                keys.append(phrase)
+    return keys
+
+
 def _focus_window(text: str, focus: str, max_chars: int) -> str:
     """长文（PDF / 公告）里只留命中关键词的段落。
 
     财报一页几十行数字，整篇塞进上下文会把关键那行挤出窗口；
     围绕每个命中点取上下文再拼起来，既省 token 又不丢原文表述。
-    香港/台湾文档多用繁体（「開支」），比词前先统一成简体再定位。
+    香港/台湾文档多用繁体或英文（「開支」「Listing expenses」），
+    匹配前统一成简体、忽略大小写，中文术语再展开成英文对应词。
     """
-    keys = [part.strip() for part in re.split(r"[\s,，、;；|]+", focus or "") if len(part.strip()) >= 2]
+    keys = expand_focus_terms(focus)
     if not keys or not text:
         return text[:max_chars]
     haystack = _to_simplified(text)
-    # 整词没命中时逐级缩短关键词，避免简繁/用词差异导致定位失效
+    # 先找完整术语/短语，找不到再逐级缩短：英文公告里 expenses 这种短词会反复出现，
+    # 优先用「listing expenses」「interim results」整条短语定位，才不会被无关段落带偏。
+    ordered = sorted(keys, key=len, reverse=True)
     attempts: list[str] = []
-    for key in keys[:6]:
-        plain = _to_simplified(key)
-        for size in (len(plain), 4, 3, 2):
+    for key in ordered:
+        plain = _to_simplified(key).lower()
+        if len(plain) >= 2 and plain not in attempts:
+            attempts.append(plain)
+    for key in ordered:
+        plain = _to_simplified(key).lower()
+        for size in (4, 3, 2):
             piece = plain[:size]
-            if len(piece) >= 2 and piece not in attempts:
+            if 2 <= len(piece) < len(plain) and piece not in attempts:
                 attempts.append(piece)
     spans: list[tuple[int, int]] = []
+    matched_keys = 0
     for key in attempts:
-        start = 0
-        while True:
-            hit = haystack.find(key, start)
-            if hit < 0:
+        pattern = re.compile(re.escape(key), re.IGNORECASE)
+        fresh: list[tuple[int, int]] = []
+        for found in pattern.finditer(haystack):
+            hit = found.start()
+            fresh.append((max(0, hit - 260), min(len(text), hit + 460)))
+            if len(spans) + len(fresh) >= 8 or len(fresh) >= 4:
                 break
-            spans.append((max(0, hit - 260), min(len(text), hit + 460)))
-            start = hit + len(key)
-            if len(spans) >= 8:
+        if fresh:
+            spans.extend(fresh)
+            matched_keys += 1
+            if matched_keys >= 2 or len(spans) >= 4:
                 break
-        if len(spans) >= 4:
-            break
     if not spans:
         return text[:max_chars]
     spans.sort()

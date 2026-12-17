@@ -17,7 +17,8 @@
     "tools": [
       "get_time",
       "web_search",
-      "web_fetch"
+      "web_fetch",
+      "hk_disclosure"
     ]
   },
   "budget": {
@@ -29,6 +30,7 @@
       "time_tool",
       "web_search",
       "web_fetch",
+      "hk_disclosure",
       "multimodal",
       "memory",
       "browser",
@@ -54,6 +56,9 @@
       "max_chars": 3000,
       "timeout": 12,
       "tries": 3
+    },
+    "hk_disclosure": {
+      "timeout": 22
     },
     "multimodal": {
       "max_images": 2,
