@@ -197,6 +197,27 @@ def asof_anchor(query: str) -> tuple[int, int] | None:
         return None
 
 
+def asof_stamp(query: str) -> str:
+    """截止日的完整日期戳，保留到「日」。
+
+    快照类数值（回答数、粉丝数、排名…）取的是某一具体日期的值：
+    「截至12月9日」和「12月」在检索里是两个口径，后者会混进整月的实时值。
+    这里按题干实际给出的精度生成「2026年12月9日 / 2026年12月 / 2026年」，
+    供检索变体使用，不改 asof_anchor 的二元组签名。
+    """
+    found = ASOF_RE.search(query or "")
+    if not found:
+        return ""
+    year, month, day = found.group(1), found.group(2), found.group(3)
+    if not year:
+        return ""
+    if month and day:
+        return f"{int(year)}年{int(month)}月{int(day)}日"
+    if month:
+        return f"{int(year)}年{int(month)}月"
+    return f"{year}年"
+
+
 def keyword_query(query: str, limit: int = 48) -> str:
     """把自然语言问句压成搜索引擎友好的关键词串（纯规则，不调模型）。
 
@@ -290,10 +311,8 @@ def expand_queries(query: str) -> list[str]:
     # 题干带「截至某年某月」时再补一条带时点的查询：
     # 快照类数值（回答数、粉丝数、排名…）只有当时的存档页/统计页才有，
     # 不带时点搜到的都是当前实时值，和题目口径对不上。
-    anchor = asof_anchor(query)
-    if anchor and cleaned:
-        year, month = anchor
-        stamp = f"{year}年{month}月" if month else f"{year}年"
+    stamp = asof_stamp(query)
+    if stamp and cleaned:
         stamped = _clean(f"{cleaned} {stamp}")
         if all(_clean(stamped).lower() != _clean(item).lower() for item in variants):
             variants.append(stamped)
@@ -310,11 +329,7 @@ def plan_directions(query: str, original: str = "") -> list[tuple[str, str]]:
     """
     base = expand_queries(query)
     cleaned = keyword_query(query)
-    anchor = asof_anchor(query)
-    stamp = ""
-    if anchor:
-        year, month = anchor
-        stamp = f"{year}年{month}月" if month else f"{year}年"
+    stamp = asof_stamp(query)
 
     directions: list[tuple[str, str]] = []
     seen: set[str] = set()

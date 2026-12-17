@@ -71,10 +71,15 @@ check(
 check("能抽出年月", search_impl.asof_anchor("截至 2026年12月9日 的数据") == (2026, 12), "")
 check("只有年份也能抽", search_impl.asof_anchor("截至2025年，某项排名") == (2025, 0), "")
 check("无时点返回 None", search_impl.asof_anchor("某公司 2026 年营收") is None, "")
+# 快照类题目要保留到「日」：只要年月会把整月的实时值混进来
+check("完整日期戳精确到日", search_impl.asof_stamp("截至 2026年12月9日 的数据") == "2026年12月9日", "")
+check("只给年月时戳到月", search_impl.asof_stamp("截至 2026年12月 的数据") == "2026年12月", "")
+check("只给年份时戳到年", search_impl.asof_stamp("截至2025年 的数据") == "2025年", "")
+check("无时点戳为空", search_impl.asof_stamp("某公司营收") == "", "")
 
 expanded = search_impl.expand_queries(LONG_Q)
 check("扩展查询不超过 3 条", len(expanded) <= 3, str(expanded))
-check("扩展查询包含时点变体", any("2026年12月" in item for item in expanded), str(expanded))
+check("扩展查询包含时点变体", any("2026年12月9日" in item for item in expanded), str(expanded))
 check("扩展查询不重复", len(set(expanded)) == len(expanded), str(expanded))
 
 # ---------------------------------------------------------------- 4. 页面内原始文件链接
@@ -146,6 +151,12 @@ check("「未给出」也判为弱答案", agent_mod._weak_answer("材料未给�
 check("有数字的答案不算弱", not agent_mod._weak_answer("共 21,477 个", "回答数是多少"), "")
 check("非数值题不因缺数字判弱", not agent_mod._weak_answer("某大学大一学生", "提出者是谁"), "")
 check("数值意图识别", agent_mod._wants_number("共有多少项") and not agent_mod._wants_number("他是谁"), "")
+# 问学历却只答笼统身份 → 弱答案，触发针对本人的定向补检
+check("笼统学历判为弱答案", agent_mod._weak_answer("孙浩然，刚满18岁的大学生", "最早提出者的学历"), "")
+check("「在读」判为弱答案", agent_mod._weak_answer("孙浩然，在读", "提出者学历是什么"), "")
+check("具体学历不算弱", not agent_mod._weak_answer("孙浩然，某大学大一学生", "最早提出者的学历"), "")
+check("带校名学历不算弱", not agent_mod._weak_answer("孙浩然，就读于北京大学", "提出者的学历"), "")
+check("问提出者本人不触发学历弱判", not agent_mod._weak_answer("孙浩然", "最早提出者是谁"), "")
 check(
     "材料里没有的数字被判为未落地",
     agent_mod._ungrounded_numbers("名录编号1712", "该项目名录编号为 1714") == ["1712"],

@@ -290,8 +290,42 @@ def _ungrounded_numbers(answer: str, material: str) -> list[str]:
     return list(dict.fromkeys(bad))[:3]
 
 
+# 题目在问「学历/学校/身份/年级」这类要落到具体值的字段
+_WANTS_IDENTITY_RE = re.compile(r"学历|就读|毕业|学校|大学|几年级|什么专业|身份|出生|籍贯")
+# 笼统到无法作为该字段答案的描述：只有这些词 = 等于没答出具体学历/身份
+_VAGUE_IDENTITY_RE = re.compile(
+    r"大学生|学生|在读|年轻人|青年|刚满?\d+岁|未成年|"
+    r"UP主|博主|网红|网友|网民|普通人|高中生|中学生"
+)
+# 答案里出现了这些具体教育信号就算落地：具体校名、年级、学位、专业。
+# 注意「大学生/中学生」本身含「学生/大学」子串，判断时要先从文本里剥掉笼统词。
+_CONCRETE_EDU_RE = re.compile(
+    r"大学|学院|学校|中学|小学|大一|大二|大三|大四|研究生|硕士|博士|本科|专科|"
+    r"年级|专业|就读于|毕业于"
+)
+
+
+def _vague_identity(answer: str, query: str) -> bool:
+    """题目问学历/身份，答案却只有笼统描述（如「刚满18岁的大学生」）时判为没落地。
+
+    这是通用的问句形状判断，不含任何具体人名/学校。触发后由补检索针对
+    已确认的实体定向查「就读学校/年级」，把笼统身份换成具体值。
+    """
+    if not _WANTS_IDENTITY_RE.search(query or ""):
+        return False
+    text = (answer or "").strip()
+    if not text:
+        return False
+    # 先把笼统词整段剥掉，再看剩下的是否还有具体教育信号，
+    # 避免「大学生」里的「大学」被当成具体校名而漏判。
+    stripped = _VAGUE_IDENTITY_RE.sub("", text)
+    if _CONCRETE_EDU_RE.search(stripped):
+        return False
+    return bool(_VAGUE_IDENTITY_RE.search(text))
+
+
 def _weak_answer(answer: str, query: str) -> bool:
-    """结论是不是「没答出来」：放弃式措辞，或该给数字却没给数字。"""
+    """结论是不是「没答出来」：放弃式措辞、该给数字却没数字、该给学历却只给笼统身份。"""
     text = (answer or "").strip()
     if not text:
         return True
@@ -299,6 +333,8 @@ def _weak_answer(answer: str, query: str) -> bool:
     if any(marker in text or marker in lowered for marker in _WEAK_MARKERS):
         return True
     if _wants_number(query) and not re.search(r"\d", text):
+        return True
+    if _vague_identity(text, query):
         return True
     return False
 
@@ -921,7 +957,14 @@ class Agent:
             and _weak_answer(final_text, query)
             and (not deadline or deadline - time.monotonic() > 45)
         ):
-            fields = ["数值"] if _wants_number(query) else ["细节"]
+            if _wants_number(query):
+                fields = ["数值"]
+            elif _WANTS_IDENTITY_RE.search(query):
+                # 问学历/身份却答成笼统词：把缺口写成「学校」这类具体字段，
+                # 规划阶段就会用「已确认的人名 + 就读学校」去定向补检。
+                fields = ["学校"]
+            else:
+                fields = ["细节"]
             bus.emit("round", "running", f"答案未落地，再补一轮：{fields[0]}", round=round_no + 1)
             planned = plan_queries(self.config, query, evidence, fields) if (
                 not deadline or deadline - time.monotonic() > 55
