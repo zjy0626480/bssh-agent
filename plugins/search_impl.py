@@ -28,7 +28,7 @@ import calendar
 import os
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor, as_completed, wait
 from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
@@ -1333,8 +1333,13 @@ def _search_firecrawl(
     }
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
     try:
+        # 实测该接口单次 3~18s 波动（冷启动更慢）；作为尽力而为后端，由调用方用
+        # 独立宽限时间决定等多久，这里给足自身读超时，避免把慢请求误判成 key 失效。
         response = requests.post(
-            FIRECRAWL_URL, json=payload, headers=headers, timeout=(6, timeout)
+            FIRECRAWL_URL,
+            json=payload,
+            headers=headers,
+            timeout=max(8.0, min(float(timeout), 20.0)),
         )
         response.raise_for_status()
         body = response.json()
@@ -1388,6 +1393,11 @@ BACKENDS = {
 # 两个变体并行发出只多几百毫秒，覆盖度提升明显。
 # Firecrawl 按次计费，不参与多变体：只用主查询跑一次，控制 credit 消耗。
 MULTI_QUERY_BACKENDS = {"bing", "bing-global", "duckduckgo", "tavily", "bocha"}
+
+# 尽力而为的慢后端：照常并发提交，但只多等一个很短宽限，没回来就放弃，
+# 不让单个慢接口拖住整轮搜索（实测 Firecrawl 冷启动可到 ~18s，热请求 ~3s）。
+BEST_EFFORT_BACKENDS = {"firecrawl"}
+BEST_EFFORT_GRACE_S = 5.0
 
 
 def normalise_backends(value) -> list[str]:
@@ -1583,49 +1593,70 @@ def _parallel_search(
     # with 退出时的 shutdown(wait=True) 仍会阻塞到慢后端跑完（实测能拖到 30s）。
     pool = ThreadPoolExecutor(max_workers=max(1, len(jobs)))
     started = {job: time.perf_counter() for job in jobs}
+
+    def absorb(future, name: str, q: str, timed_out: bool = False) -> None:
+        """收下一个任务的结果/错误写入 raw 与 reports；超时未完成只记报告。"""
+        elapsed = int((time.perf_counter() - started[(name, q)]) * 1000)
+        if timed_out and not future.done():
+            if q == queries[0]:
+                reports[name] = {
+                    "ok": False,
+                    "count": 0,
+                    "ms": elapsed,
+                    "error": "等待超时，已跳过",
+                }
+                errors.append(f"{name}: 等待超时，已跳过")
+            return
+        try:
+            items = future.result(timeout=0)
+        except Exception as exc:  # 单个后端失败不影响整体
+            if q == queries[0]:
+                message = f"{type(exc).__name__}: {exc}"
+                errors.append(f"{name}: {message}")
+                reports[name] = {
+                    "ok": False,
+                    "count": 0,
+                    "ms": elapsed,
+                    "error": message[:200],
+                }
+            return
+        raw.setdefault(name, {})[q] = items
+        if q == queries[0]:
+            reports[name] = {
+                "ok": bool(items),
+                "count": len(items),
+                "ms": elapsed,
+                "error": "",
+            }
+
     try:
         futures = {
             pool.submit(BACKENDS[name], q, limit, timeout, fresh): (name, q)
             for name, q in jobs
         }
+        fast = {f: k for f, k in futures.items() if k[0] not in BEST_EFFORT_BACKENDS}
+        slow = {f: k for f, k in futures.items() if k[0] in BEST_EFFORT_BACKENDS}
+
+        # 常规后端：按整体超时等待
         try:
-            for future in as_completed(futures, timeout=timeout + 2):
-                name, q = futures[future]
-                elapsed = int((time.perf_counter() - started[(name, q)]) * 1000)
-                try:
-                    items = future.result(timeout=0)
-                except Exception as exc:  # 单个后端失败不影响整体
-                    if q == queries[0]:
-                        message = f"{type(exc).__name__}: {exc}"
-                        errors.append(f"{name}: {message}")
-                        reports[name] = {
-                            "ok": False,
-                            "count": 0,
-                            "ms": elapsed,
-                            "error": message[:200],
-                        }
-                    continue
-                raw.setdefault(name, {})[q] = items
-                if q == queries[0]:
-                    reports[name] = {
-                        "ok": bool(items),
-                        "count": len(items),
-                        "ms": elapsed,
-                        "error": "",
-                    }
+            for future in as_completed(fast, timeout=timeout + 2):
+                name, q = fast[future]
+                absorb(future, name, q)
         except Exception:
-            # 整体等待超时：没跑完的后端按超时记录
-            for name, _q in jobs:
-                if name in reports:
-                    continue
-                elapsed = int((time.perf_counter() - started[(name, _q)]) * 1000)
-                reports[name] = {
-                    "ok": False,
-                    "count": 0,
-                    "ms": elapsed,
-                    "error": "整体等待超时",
-                }
-                errors.append(f"{name}: 整体等待超时")
+            # 整体等待超时：没跑完的常规后端按超时记录
+            for future, (name, q) in fast.items():
+                if name not in reports:
+                    absorb(future, name, q, timed_out=True)
+
+        # 尽力而为后端：只多等很短宽限，没回来就丢掉，不拖慢整轮
+        if slow:
+            done, _pending = wait(list(slow), timeout=BEST_EFFORT_GRACE_S)
+            for future in done:
+                name, q = slow[future]
+                absorb(future, name, q)
+            for future, (name, q) in slow.items():
+                if future not in done:
+                    absorb(future, name, q, timed_out=True)
     finally:
         # 慢后端留在后台自己收尾，不再阻塞主流程
         pool.shutdown(wait=False, cancel_futures=True)
