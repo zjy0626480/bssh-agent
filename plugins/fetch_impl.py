@@ -24,6 +24,7 @@ import subprocess
 import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from pathlib import Path
 from urllib.parse import urljoin, urlparse
 
 import requests
@@ -346,6 +347,117 @@ def _list_links(text: str, base_url: str, limit: int = 8) -> list[dict]:
             {"url": url, "text": label[:60] or url.rsplit("/", 1)[-1][:50], "kind": kind}
         )
     return rows[:limit]
+
+
+# ---------------------------------------------------------------- 列表/归档页条目
+# 列表页（通知公告、归档、榜单）的条目全是链接，文本密度很低，
+# _pick_container 会把它整块跳过、只留下导航栏——模型看不到任何日期和标题。
+# 这里单独从结构里抽「日期 + 标题 + 链接」条目，补回正文，供按区间计数/筛选。
+
+_ENTRY_DATE_RE = re.compile(r"(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?")
+_LIST_ENTRY_LIMIT = 25
+_ENTRY_BLOCK_TAGS = {"li", "tr", "dd", "dt", "td", "p", "div"}
+_ENTRY_STOP_TAGS = {"body", "html", "ul", "ol", "table", "tbody", "section", "main", "article"}
+_PAGER_MAX_RE = re.compile(r"(?:list|index|page|pager)[^0-9]{0,4}(\d{1,4})", re.I)
+
+
+def _norm_entry_date(year: str, month: str, day: str) -> str:
+    try:
+        y, m, d = int(year), int(month), int(day)
+    except (TypeError, ValueError):
+        return ""
+    if not (2000 <= y <= 2100 and 1 <= m <= 12 and 1 <= d <= 31):
+        return ""
+    return f"{y:04d}-{m:02d}-{d:02d}"
+
+
+def _list_entries(text: str, base_url: str, limit: int = _LIST_ENTRY_LIMIT) -> list[dict]:
+    """从列表/归档页 HTML 抽出「日期 + 标题 + 链接」条目。
+
+    只看结构：锚点本身或最近 4 层小块容器（li/tr/dd/div/td）里要有完整年月日；
+    导航、分页、栏目入口这类没有日期的链接不算条目。不依赖任何站点名。
+    """
+    if not text or "<a" not in text.lower():
+        return []
+    try:
+        tree = LH.fromstring(text)
+    except Exception:
+        return []
+    rows: list[dict] = []
+    seen: set[str] = set()
+    for node in tree.xpath("//a[@href]"):
+        href = (node.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        url = urljoin(base_url, href).split("#")[0]
+        if not url.lower().startswith("http"):
+            continue
+        label = _collapse(node.text_content() or "").strip()
+        if not label or len(label) > 140:
+            continue
+        found = _ENTRY_DATE_RE.search(label)
+        if not found:
+            cur = node
+            for _ in range(5):
+                parent = cur.getparent()
+                if parent is None:
+                    break
+                tag = parent.tag if isinstance(parent.tag, str) else ""
+                if tag in _ENTRY_STOP_TAGS:
+                    break
+                cur = parent
+                if tag not in _ENTRY_BLOCK_TAGS:
+                    continue
+                snippet = _collapse(cur.text_content() or "")
+                if len(snippet) > 260:
+                    break
+                hit = _ENTRY_DATE_RE.search(snippet)
+                if hit:
+                    found = hit
+                    break
+        if not found:
+            continue
+        date = _norm_entry_date(*found.groups())
+        if not date or url in seen:
+            continue
+        seen.add(url)
+        rows.append({"date": date, "title": label[:120], "url": url})
+    rows.sort(key=lambda item: item["date"], reverse=True)
+    return rows[:limit]
+
+
+def _list_page_block(entries: list[dict]) -> str:
+    lines = "\n".join(
+        f"{item['date']} | {item['title']} | {item['url']}"
+        for item in entries[: _LIST_ENTRY_LIMIT]
+    )
+    return (
+        f"【本页列表条目（{len(entries)} 条，日期 | 标题 | 链接）】\n"
+        f"{lines}\n\n"
+    )
+
+
+def _pager_meta(url: str, list_links: list[dict]) -> dict:
+    """当前页与栏目总页数（从列表页自身的页码链接推断，供上层提示直达目标页）。"""
+    pages: list[int] = []
+    for item in list_links or []:
+        match = _PAGER_MAX_RE.search(item.get("url", ""))
+        if match:
+            try:
+                pages.append(int(match.group(1)))
+            except ValueError:
+                pass
+    current = 0
+    match = _PAGER_MAX_RE.search(url or "")
+    if match:
+        try:
+            current = int(match.group(1))
+        except ValueError:
+            current = 0
+    total = max(pages) if pages else 0
+    if total and current:
+        total = max(total, current)
+    return {"current": current, "total": total}
 
 
 # 页面内容图：按 URL 路径/alt 的结构特征打分，不依赖任何站点词表或题目实体。
@@ -709,6 +821,119 @@ def _proxy_text(url: str, timeout: float = 15.0) -> dict | None:
     }
 
 
+# ---------------------------------------------------------------- Firecrawl 渲染降级
+# 反爬 403/429、JS 渲染空壳（抖音/微博长文/SPA）站点，requests 拿不到正文时，
+# 用 Firecrawl v2 scrape 渲染一次（1 credit/页）。只在快失败场景触发并带熔断，
+# 不会给正常页面增加 credit 消耗，也不拖慢能直接抓通的页面。
+FIRECRAWL_SCRAPE_URL = "https://api.firecrawl.dev/v2/scrape"
+_FC_SCRAPE_STATE = {"dead_until": 0.0, "reason": "", "key": ""}
+_FC_SCRAPE_CACHE: dict[str, tuple[float, dict | None]] = {}
+FC_SCRAPE_TTL = 300.0
+FC_SCRAPE_DEAD_CODES = (401, 402, 403, 429, 432, 433)
+
+
+def _firecrawl_key() -> str:
+    key = (os.environ.get("FIRECRAWL_API_KEY") or "").strip()
+    if key:
+        return key
+    try:
+        from core.config import load_env_file
+
+        load_env_file()
+        key = (os.environ.get("FIRECRAWL_API_KEY") or "").strip()
+        if key:
+            return key
+    except Exception:
+        pass
+    # 兜底直接读项目根 .env（插件单测/离线运行没有 core 时）
+    env_file = Path(__file__).resolve().parent.parent / ".env"
+    try:
+        for raw in env_file.read_text(encoding="utf-8").splitlines():
+            line = raw.strip()
+            if line.startswith("FIRECRAWL_API_KEY="):
+                return line.split("=", 1)[1].strip().strip('"').strip("'")
+    except OSError:
+        pass
+    return ""
+
+
+def _note_fc_scrape_dead(status: int, message: str = "") -> None:
+    if status in FC_SCRAPE_DEAD_CODES:
+        _FC_SCRAPE_STATE["dead_until"] = time.time() + 1800
+        _FC_SCRAPE_STATE["reason"] = (message or f"HTTP {status}")[:60]
+
+
+def _firecrawl_scrape(url: str, timeout: float = 8.0) -> dict | None:
+    """用 Firecrawl 渲染抓取页面正文（markdown），任何失败都返回 None 不影响主链路。"""
+    key = _firecrawl_key()
+    if not key:
+        return None
+    if _FC_SCRAPE_STATE["key"] and _FC_SCRAPE_STATE["key"] != key:
+        _FC_SCRAPE_STATE.update({"dead_until": 0.0, "reason": ""})
+    _FC_SCRAPE_STATE["key"] = key
+    if _FC_SCRAPE_STATE["dead_until"] > time.time():
+        return None
+    cached = _FC_SCRAPE_CACHE.get(url)
+    if cached and time.time() - cached[0] < FC_SCRAPE_TTL:
+        return dict(cached[1]) if cached[1] else None
+    payload = {
+        "url": url,
+        "formats": ["markdown"],
+        "onlyMainContent": True,
+        "waitFor": 1800,
+        "timeout": int(max(5000, min(float(timeout), 25.0) * 1000)),
+        "blockAds": True,
+        "removeBase64Images": True,
+    }
+    try:
+        response = requests.post(
+            FIRECRAWL_SCRAPE_URL,
+            json=payload,
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            timeout=max(5.0, min(float(timeout), 20.0)),
+        )
+        status = int(response.status_code)
+        body = response.json() if response.content else {}
+        if status >= 400 or (isinstance(body, dict) and body.get("success") is False):
+            message = ""
+            if isinstance(body, dict):
+                message = str(body.get("error") or body.get("message") or "")
+            _note_fc_scrape_dead(status, message)
+            _FC_SCRAPE_CACHE[url] = (time.time(), None)
+            return None
+    except Exception:
+        return None
+    data = body.get("data") if isinstance(body, dict) else None
+    if isinstance(data, list):
+        data = data[0] if data and isinstance(data[0], dict) else {}
+    if not isinstance(data, dict):
+        return None
+    markdown = (data.get("markdown") or data.get("content") or "").strip()
+    if len(markdown) < 120:
+        _FC_SCRAPE_CACHE[url] = (time.time(), None)
+        return None
+    text = _clean_lines(_collapse(markdown))
+    if len(text) < 60:
+        _FC_SCRAPE_CACHE[url] = (time.time(), None)
+        return None
+    metadata = data.get("metadata") if isinstance(data.get("metadata"), dict) else {}
+    page = {
+        "ok": True,
+        "url": url,
+        "status": 200,
+        "content_type": "text/markdown",
+        "title": str(metadata.get("title") or "").strip(),
+        "chars": len(text),
+        "paragraphs": text.count("\n") + 1,
+        "quality": _quality(len(text), text.count("\n") + 1),
+        "truncated": False,
+        "text": text,
+        "via": "firecrawl",
+    }
+    _FC_SCRAPE_CACHE[url] = (time.time(), page)
+    return dict(page)
+
+
 # ---------------------------------------------------------------- 站点适配表
 # JS 渲染 / 强反爬的站点，正文抓下来只有骨架或直接 403，改走它自己的公开 JSON 接口。
 #
@@ -743,7 +968,16 @@ SITE_ADAPTERS: tuple[dict, ...] = (
 )
 
 # 只对移动端 UA 放行的站点（桌面 UA 直接 403）。同样是域名级规则，与题目无关。
-MOBILE_UA_HOSTS = ("zhihu.com", "weibo.com", "xiaohongshu.com", "douban.com", "tieba.baidu.com")
+MOBILE_UA_HOSTS = (
+    "zhihu.com",
+    "weibo.com",
+    "weibo.cn",
+    "xiaohongshu.com",
+    "douban.com",
+    "tieba.baidu.com",
+    "douyin.com",
+    "iesdouyin.com",
+)
 
 # 正文短于这个长度时，认为抓到的是 JS 骨架而非正文，值得走一次接口兜底
 SKELETON_CHARS = 1500
@@ -896,6 +1130,17 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
                 proxied["text"] = focused[:max_chars]
                 proxied["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
                 return proxied
+            # 反爬 403/429/429 限流/超时：再用 Firecrawl 渲染抓一次（1 credit，带熔断）
+            scraped = _firecrawl_scrape(url, timeout=min(8.0, max(4.0, timeout * 0.6)))
+            if scraped is not None:
+                _HOST_FAILS.pop(host, None)
+                scraped["text"] = _focus_window(
+                    scraped["text"], focus, max(max_chars, 6000)
+                )[:max_chars]
+                scraped["chars"] = len(scraped["text"])
+                scraped["paragraphs"] = scraped["text"].count("\n") + 1
+                scraped["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
+                return scraped
             _note_host_fail(host, error_text, hard=hard_fail or status in (401, 403, 429))
             return {
                 "ok": False,
@@ -971,6 +1216,8 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
     doc_links: list[dict] = []
     page_images: list[dict] = []
     list_links: list[dict] = []
+    list_entries: list[dict] = []
+    via = ""
     try:
         if "json" in content_type:
             data = json.loads(_decode(raw, response.encoding))
@@ -982,6 +1229,7 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
             doc_links = _doc_links(markup, response.url, focus)
             page_images = _page_images(markup, response.url, focus)
             list_links = _list_links(markup, response.url)
+            list_entries = _list_entries(markup, response.url)
         else:
             text = _collapse(_decode(raw, response.encoding))
     except Exception as exc:
@@ -994,6 +1242,12 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
         }
 
     text = _clean_lines(_collapse(text))
+
+    # 列表/归档页的条目都是链接，正文提取会只留导航栏：把条目块补回正文开头。
+    if len(list_entries) >= 3:
+        in_text = sum(1 for item in list_entries if item["date"] in text)
+        if len(text) < 1500 or in_text < len(list_entries) / 2:
+            text = _list_page_block(list_entries) + text
 
     # 页面正文过短 = 抓到的是 JS 骨架而非内容；若该站点在适配表里，改取其公开 JSON 接口
     if len(text) < SKELETON_CHARS:
@@ -1008,15 +1262,23 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
                         label = spec.get("label") or "该页面"
                         text = f"（{label}为 JS 渲染，以下取自公开 JSON 接口）\n" + "\n".join(flat)
                         title = payload.get("name") or title
+                        via = "json"
                 except Exception:
                     pass
+        # 仍是空壳（抖音/微博/SPA 等）：用 Firecrawl 渲染抓一次
+        if len(text) < 600:
+            scraped = _firecrawl_scrape(url, timeout=min(8.0, max(4.0, timeout * 0.6)))
+            if scraped and len(scraped.get("text") or "") > len(text):
+                text = scraped["text"]
+                title = scraped.get("title") or title
+                via = "firecrawl"
 
     total_chars = len(text)
     paragraphs = text.count("\n") + 1 if text else 0
     truncated = total_chars > max_chars or download_truncated
     visible = text[:max_chars]
 
-    return {
+    result = {
         "ok": True,
         "url": response.url,
         "status": response.status_code,
@@ -1030,8 +1292,13 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
         "doc_links": doc_links,
         "page_images": page_images,
         "list_links": list_links,
+        "list_entries": list_entries,
+        "list_meta": _pager_meta(response.url, list_links),
         "elapsed_ms": int((time.perf_counter() - started) * 1000),
     }
+    if via:
+        result["via"] = via
+    return result
 
 
 def fetch_best(

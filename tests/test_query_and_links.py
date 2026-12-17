@@ -449,6 +449,272 @@ finally:
     fetch_impl.fetch = _orig_fetch
 check("列表页 web_fetch 追加逐条计数钩子", "这是列表/归档页钩子" in wf_list.content, wf_list.content[-200:])
 
+# ---------------------------------------------------------------- 12. 本轮 v2 错题 Trace 驱动的通用加固
+# 列表页条目被文本密度提取丢掉 / 反爬空壳走渲染降级 / 图床防盗链导致图读不到
+
+from plugins import multimodal, web_fetch as web_fetch_mod2  # noqa: E402
+
+LIST_HTML = """<html><head><title>本科生通知</title></head><body>
+<div class="nav"><a href="/">首页</a><a href="/xygk/">学院概况</a><a href="/szdw/">师资队伍</a></div>
+<ul class="news">
+<li><span>2024-08-12</span><a href="/cs/2024/0812/c22291a1/page.htm">关于2024年秋季学期本科生注册的通知</a></li>
+<li><a href="/cs/2024/0927/c22291a2/page.htm">关于2024年国庆假期调课的通知</a><span>2024-09-27</span></li>
+<li><span>2025-01-03</span><a href="/cs/2025/0103/c22291a3/page.htm">2025年春季学期选课通知</a></li>
+</ul>
+<div class="pager"><a href="list9.htm">上一页</a><a href="list11.htm">下一页</a><a href="list136.htm">尾页</a></div>
+</body></html>"""
+
+_entries = fetch_impl._list_entries(LIST_HTML, "https://www2.example.edu.cn/cs/22291/list10.htm")
+check("列表页条目被结构化提取", len(_entries) == 3, str(_entries))
+check(
+    "列表条目带日期/标题/链接且按日期倒序",
+    bool(_entries)
+    and _entries[0]["date"] == "2025-01-03"
+    and "注册" in _entries[-1]["title"]
+    and _entries[-1]["url"].startswith("https://www2.example.edu.cn/cs/2024/0812/"),
+    str(_entries[:1]),
+)
+check("非条目导航链接不被当成列表条目", all("首页" not in item["title"] for item in _entries), str(_entries))
+_meta = fetch_impl._pager_meta(
+    "https://www2.example.edu.cn/cs/22291/list10.htm",
+    [
+        {"url": "https://www2.example.edu.cn/cs/22291/list9.htm", "text": "上一页", "kind": "分页"},
+        {"url": "https://www2.example.edu.cn/cs/22291/list11.htm", "text": "下一页", "kind": "分页"},
+        {"url": "https://www2.example.edu.cn/cs/22291/list136.htm", "text": "尾页", "kind": "分页"},
+    ],
+)
+check("分页元信息识别当前页与总页数", _meta == {"current": 10, "total": 136}, str(_meta))
+
+
+class _FakeHtmlResponse:
+    def __init__(self, body: str, url: str, content_type: str = "text/html; charset=utf-8"):
+        self.status_code = 200
+        self.headers = {"Content-Type": content_type}
+        self.url = url
+        self.encoding = "utf-8"
+        self._raw = body.encode("utf-8")
+
+    def raise_for_status(self):
+        return None
+
+    def iter_content(self, size):
+        yield self._raw
+
+    def close(self):
+        return None
+
+
+_orig_get = fetch_impl.requests.get
+_orig_post = fetch_impl.requests.post
+_orig_fc = fetch_impl._firecrawl_scrape
+try:
+    fetch_impl._firecrawl_scrape = lambda *a, **k: None
+    fetch_impl._HOST_FAILS.clear()
+    fetch_impl.requests.get = lambda *a, **k: _FakeHtmlResponse(
+        LIST_HTML, "https://www2.example.edu.cn/cs/22291/list10.htm"
+    )
+    _page = fetch_impl.fetch("https://www2.example.edu.cn/cs/22291/list10.htm", max_chars=3000)
+    check(
+        "fetch 列表页时条目块补回正文开头",
+        _page.get("ok") and _page["text"].startswith("【本页列表条目")
+        and "2024-08-12 | " in _page["text"] and len(_page.get("list_entries") or []) == 3,
+        _page.get("text", "")[:120],
+    )
+    check("fetch 返回列表条目与分页元信息", _page.get("list_meta") == {"current": 10, "total": 136}, str(_page.get("list_meta")))
+
+    # Firecrawl 渲染降级：HTTP 429 后自动走 scrape，返回 markdown 正文
+    import requests as _rq  # noqa: E402
+
+    class _FakeScrapeResp:
+        status_code = 200
+        content = b"{}"
+
+        def json(self):
+            return {
+                "success": True,
+                "data": {
+                    "markdown": "# 抖音主页\n\n年龄：29 所在地：湖南长沙\n" + "正文" * 100,
+                    "metadata": {"title": "某主页"},
+                },
+            }
+
+    calls = {"get": 0, "post": 0, "body": None, "headers": None}
+
+    def _raise_http(*a, **k):
+        calls["get"] += 1
+        resp = _rq.Response()
+        resp.status_code = 429
+        raise _rq.HTTPError("429 Client Error: Too Many Requests", response=resp)
+
+    def _fake_post(url, json=None, headers=None, timeout=None):
+        calls["post"] += 1
+        calls["body"] = json
+        calls["headers"] = headers
+        assert url == fetch_impl.FIRECRAWL_SCRAPE_URL
+        return _FakeScrapeResp()
+
+    import os as _os  # noqa: E402
+    _saved_key = _os.environ.get("FIRECRAWL_API_KEY")
+    _os.environ["FIRECRAWL_API_KEY"] = "fc-test"
+    fetch_impl._FC_SCRAPE_CACHE.clear()
+    fetch_impl._FC_SCRAPE_STATE.update({"dead_until": 0.0, "reason": "", "key": ""})
+    fetch_impl._HOST_FAILS.clear()
+    fetch_impl._firecrawl_scrape = _orig_fc
+    fetch_impl.requests.get = _raise_http
+    fetch_impl.requests.post = _fake_post
+    _scrape_page = fetch_impl.fetch("https://www.douyin.com/user/demo", max_chars=3000)
+    _os.environ.pop("FIRECRAWL_API_KEY", None)
+    if _saved_key is not None:
+        _os.environ["FIRECRAWL_API_KEY"] = _saved_key
+    check(
+        "反爬 429 自动降级 Firecrawl 渲染抓取",
+        _scrape_page.get("ok") and _scrape_page.get("via") == "firecrawl"
+        and "年龄：29" in _scrape_page.get("text", ""),
+        str(_scrape_page)[:200],
+    )
+    check(
+        "Firecrawl scrape 请求只取 markdown 且只抓主内容",
+        calls["post"] == 1 and calls["body"].get("formats") == ["markdown"]
+        and calls["body"].get("onlyMainContent") is True
+        and calls["headers"].get("Authorization") == "Bearer fc-test",
+        str(calls["body"])[:200],
+    )
+finally:
+    fetch_impl.requests.get = _orig_get
+    fetch_impl.requests.post = _orig_post
+    fetch_impl._firecrawl_scrape = _orig_fc
+    fetch_impl._HOST_FAILS.clear()
+    fetch_impl._FC_SCRAPE_CACHE.clear()
+    fetch_impl._FC_SCRAPE_STATE.update({"dead_until": 0.0, "reason": "", "key": ""})
+
+check(
+    "图床防盗链按域名补 Referer",
+    multimodal._referer_for("https://wx1.sinaimg.cn/a.jpg") == "https://weibo.com/"
+    and multimodal._referer_for("https://example.com/a.jpg") == "",
+    "",
+)
+check("HTML 错误页不被误判成图片", multimodal._sniff_image(b"<html>forbidden</html>", "text/html") == "", "")
+check("JPEG magic 能被识别", multimodal._sniff_image(b"\xff\xd8\xff\xe0" + b"0" * 20, "") == "image/jpeg", "")
+
+import requests as _requests2  # noqa: E402
+
+_orig_req_get = _requests2.get
+_seen_headers: list[dict] = []
+
+
+class _FakeImgResp:
+    def __init__(self, status=200, body=b"\xff\xd8\xff\xe0" + b"0" * 100, ctype="image/jpeg"):
+        self.status_code = status
+        self.headers = {"Content-Type": ctype}
+        self._body = body
+
+    def iter_content(self, size):
+        yield self._body
+
+
+def _fake_img_get(url, timeout=None, stream=None, headers=None, **k):
+    _seen_headers.append(dict(headers or {}))
+    if headers and headers.get("Referer") == "https://weibo.com/":
+        return _FakeImgResp(status=403, body=b"<html>forbidden</html>", ctype="text/html")
+    return _FakeImgResp()
+
+
+try:
+    _requests2.get = _fake_img_get
+    _uri, _err = multimodal.to_data_uri("https://wx1.sinaimg.cn/demo.jpg")
+finally:
+    _requests2.get = _orig_req_get
+check(
+    "图床带 Referer 失败后自动无 Referer 重试成功",
+    not _err and _uri.startswith("data:image/jpeg;base64,")
+    and _seen_headers and _seen_headers[0].get("Referer") == "https://weibo.com/",
+    f"{_err} {_seen_headers}",
+)
+
+
+def _fake_img_error(url, timeout=None, stream=None, headers=None, **k):
+    return _FakeImgResp(status=200, body=b"<html>not an image</html>", ctype="text/html")
+
+
+try:
+    _requests2.get = _fake_img_error
+    _uri2, _err2 = multimodal.to_data_uri("https://wx1.sinaimg.cn/demo2.jpg")
+finally:
+    _requests2.get = _orig_req_get
+check("返回 HTML 时明确报错而不是当图片", not _uri2 and "不是图片" in _err2, _err2)
+
+_attach_ctx = type("C", (), {"images": []})()
+_attach_fail = multimodal._handle_attach({"ref": "Z:/definitely/not/exists/none.jpg"}, _attach_ctx)
+check(
+    "attach_image 失败时返回明确 error",
+    (not _attach_fail.ok) and bool(_attach_fail.error) and "图片读取失败" in _attach_fail.error,
+    str(_attach_fail.error),
+)
+
+# 带图汇总若被模型拒绝（不支持图片输入），应退回纯文本再汇总，不丢材料
+_synth_calls: list[dict] = []
+_orig_chat = agent_mod.llm.chat
+
+
+def _fake_chat(config, messages, **kwargs):
+    _synth_calls.append({"content": messages[1]["content"]})
+    if isinstance(messages[1]["content"], list):
+        return agent_mod.llm.Reply(ok=False, error="HTTP 400: image_url not supported")
+    return agent_mod.llm.Reply(ok=True, text="42")
+
+
+try:
+    agent_mod.llm.chat = _fake_chat
+    _answer = agent_mod.synth_answer(
+        {"llm": {"adapter": "openai", "base_url": "http://x", "model": "text-only", "api_key_env": "X"}},
+        "示例问题",
+        ["材料里写着 42"],
+        images=["https://example.com/a.jpg"],
+        content_builder=lambda text, images: [
+            {"type": "text", "text": text},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AA=="}},
+        ],
+    )
+finally:
+    agent_mod.llm.chat = _orig_chat
+check(
+    "带图汇总被拒时回退纯文本仍能出答案",
+    _answer == "42" and len(_synth_calls) == 2 and isinstance(_synth_calls[1]["content"], str),
+    f"{_answer} calls={len(_synth_calls)}",
+)
+
+# 列表页钩子：总页数 + 分页链接（模型不再只翻相邻页）
+wf_ctx = _Ctx()
+wf_ctx.query = LIST_Q
+wf_page = {
+    "ok": True,
+    "url": "https://www2.example.edu.cn/cs/22291/list10.htm",
+    "title": "本科生通知",
+    "chars": 800,
+    "quality": "medium",
+    "text": "【本页列表条目（3 条，日期 | 标题 | 链接）】\n2024-09-27 | 通知 | https://x/1\n",
+    "page_images": [],
+    "doc_links": [],
+    "list_entries": [{"date": "2024-09-27", "title": "通知", "url": "https://x/1"}]
+    + [{"date": "2024-09-0%d" % i, "title": "通知", "url": f"https://x/{i}"} for i in (1, 2)],
+    "list_links": [
+        {"url": "https://www2.example.edu.cn/cs/22291/list11.htm", "text": "下一页", "kind": "分页"},
+        {"url": "https://www2.example.edu.cn/cs/22291/list136.htm", "text": "尾页", "kind": "分页"},
+    ],
+    "list_meta": {"current": 10, "total": 136},
+}
+try:
+    fetch_impl.fetch = lambda *a, **k: wf_page
+    wf_out = web_fetch_mod2._handle({"url": wf_page["url"]}, wf_ctx)
+finally:
+    fetch_impl.fetch = _orig_fetch
+check(
+    "列表页钩子给出栏目总页数并提示直达目标页",
+    "本栏目共 136 页" in wf_out.content and "按日期比例估算页码" in wf_out.content
+    and "list136.htm" in wf_out.content,
+    wf_out.content[-240:],
+)
+
 # ---------------------------------------------------------------- 汇总
 passed = sum(1 for _name, ok, _detail in results if ok)
 for name, ok, detail in results:

@@ -82,8 +82,11 @@ DEFAULT_SYSTEM = """你是一个联网检索助手，可以调用工具查资料
    转述推广的人不算提出者；先认准提出者本人，再按其本人资料回答学历/身份等字段。
 9. 问「多少条/哪些通知/榜单/互动榜」时，打开列表页按日期逐条计数，有分页就继续，
    不要用搜索摘要里的一条当全部；题干指定的官网/频道优先用 site: 或站内搜索定位原文。
-10. 若抓取结果列出「本页正文图片」，且题目问的是图里数值/标注，必须调用 attach_image 看图；
-    正文没有写出图上数字不代表材料没有，搜索引擎自身的结果页也不是证据。
+   列表页正文会直接列出「本页列表条目（日期 | 标题 | 链接）」；目标日期更早时按栏目总页数
+   直接跳到估算页或尾页，不要只翻相邻几页，也不要按每页条数乘一个数估算。
+10. 若抓取结果列出「本页正文图片」，且题目问的是图里数值/标注/榜单名次/主页字段，必须调用
+    attach_image 看图；正文没有写出图上信息不代表材料没有，搜索引擎自身的结果页也不是证据。
+    图片读取失败时看报错原因，换同页其他图片地址或换来源，不要直接猜。
 11. 题干指定官网/主页/频道/账号时，搜索摘要、百科词条和同名品牌页面都不算证据：
     必须直接打开那个主页或频道页再答。页面是 JS 渲染时，试移动版地址、抓取结果里
     给出的公开接口或列表链接；主页标注的字段以打开后的页面为准，不要用二手简介代替。
@@ -264,6 +267,11 @@ def synth_answer(
         {"role": "user", "content": content},
     ]
     reply = llm.chat(config, messages, temperature=0.0, timeout=timeout)
+    # 平台下发的模型若不支持图片输入，带图 content 会直接报错；退回纯文本再汇总一次，
+    # 不能因为汇总带图把已经抓到的材料整份丢掉。
+    if not reply.ok and not isinstance(content, str):
+        messages[1]["content"] = user_text
+        reply = llm.chat(config, messages, temperature=0.0, timeout=timeout)
     return (reply.text or "").strip() if reply.ok else ""
 
 
@@ -1014,7 +1022,10 @@ class Agent:
         if (
             page_image_urls
             and not called_image_tool
-            and _IMAGE_DEPENDENT_RE.search(query or "")
+            and (
+                _IMAGE_DEPENDENT_RE.search(query or "")
+                or _LIST_DEPENDENT_RE.search(query or "")
+            )
         ):
             added = 0
             for url in page_image_urls[:3]:

@@ -48,6 +48,8 @@ def _wants_list(query: str) -> bool:
 
 
 def _looks_like_list_page(page: dict) -> bool:
+    if len(page.get("list_entries") or []) >= 2:
+        return True
     text = page.get("text") or ""
     url = page.get("url") or ""
     if len(_DATE_RE.findall(text)) >= 2:
@@ -121,10 +123,10 @@ def _handle(args: dict, ctx) -> ToolResult:
             f"{index}. {item.get('alt') or '正文配图'} → {item.get('url')}"
             for index, item in enumerate(images[:image_limit], 1)
         )
-        if _wants_image(query):
+        if _wants_image(query) or _wants_list(query):
             hint = (
-                "本页正文图片（本题答案依赖图内数值/标注，必须先用 attach_image 读这些图片再作答；"
-                "只读正文不算核过图）："
+                "本页正文图片（榜单名次/昵称、主页字段或图内数值常只出现在配图里，"
+                "必须先用 attach_image 读这些图片再作答；只读正文不算核过图）："
             )
         else:
             hint = "本页正文图片（问题问到图里内容时用 attach_image 读这些地址再回答）："
@@ -142,16 +144,22 @@ def _handle(args: dict, ctx) -> ToolResult:
             "按题干日期区间逐条核对标题和日期，有「下一页/页码」就继续抓取后续页，"
             "最后只返回符合区间和栏目条件的条数或条目。"
         )
-        links = page.get("list_links") or []
+        meta = page.get("list_meta") or {}
+        current, total = int(meta.get("current") or 0), int(meta.get("total") or 0)
+        if total:
+            hint += f"\n本栏目共 {total} 页" + (f"，当前是第 {current} 页" if current else "") + "。"
+            hint += (
+                "目标日期比本页更早时，按「栏目总页数」用尾页链接或按日期比例估算页码直接跳到对应页，"
+                "不要只翻相邻几页，也不要按每页条数乘一个数估算条数；"
+                "翻到目标年月后再逐条核对日期区间。"
+            )
+        links = [item for item in (page.get("list_links") or []) if item.get("kind") == "分页"]
         if links:
             rows = "\n".join(
                 f"{index}. [{item.get('kind') or '链接'}] {item.get('text') or ''} → {item.get('url')}"
-                for index, item in enumerate(links[:8], 1)
+                for index, item in enumerate(links[:6], 1)
             )
-            hint += (
-                "\n本页识别到的条目/分页链接（逐条 web_fetch 核对；标为分页的要继续抓）：\n"
-                + rows
-            )
+            hint += "\n本页识别到的分页链接（要翻页就继续 web_fetch 这些地址）：\n" + rows
         body = f"{body}\n\n{hint}"
     return ToolResult(ok=True, content=f"{header}\n{page.get('url')}\n\n{body}", data={"page": page})
 

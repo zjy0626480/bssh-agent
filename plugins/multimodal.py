@@ -23,6 +23,18 @@ NAME = "multimodal"
 _SETTINGS: dict = {"max_images": 2, "inline": True, "max_bytes": 4_000_000}
 
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+# 图床防盗链：部分图片 CDN 只接受来自自家站点的 Referer（否则 403/空响应）。
+# 这是域名级抓取能力规则，不涉及任何题目。
+IMAGE_REFERERS = (
+    ("sinaimg.cn", "https://weibo.com/"),
+    ("weibo.cn", "https://weibo.com/"),
+    ("hdslb.com", "https://www.bilibili.com/"),
+    ("zhimg.com", "https://www.zhihu.com/"),
+    ("douyinpic.com", "https://www.douyin.com/"),
+    ("byteimg.com", "https://www.douyin.com/"),
+    ("xhscdn.com", "https://www.xiaohongshu.com/"),
+    ("qpic.cn", "https://mp.weixin.qq.com/"),
+)
 URL_RE = re.compile(r"https?://[^\s<>\"'）)\]，。]+", re.IGNORECASE)
 MARKDOWN_IMAGE_RE = re.compile(r"!\[[^\]]*\]\(([^)\s]+)\)")
 # 本地路径：/abs、~/、./、以及 Windows 盘符 C:\ 或 C:/
@@ -70,6 +82,86 @@ def extract_images(text: str, limit: int | None = None) -> list[str]:
     return unique[:limit]
 
 
+def _sniff_image(raw: bytes, content_type: str = "") -> str:
+    """按文件头辨认是不是图片，返回 MIME；不是图片返回空串。
+
+    反爬/防盗链常返回 200 + 一段 HTML 错误页，只看 Content-Type 会把错误页
+    当图片塞给模型，所以以 magic byte 为准。
+    """
+    head = (raw or b"")[:24]
+    if head.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if head.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if head[:4] == b"RIFF" and head[8:12] == b"WEBP":
+        return "image/webp"
+    if head[:6] in (b"GIF87a", b"GIF89a"):
+        return "image/gif"
+    if head.startswith(b"BM"):
+        return "image/bmp"
+    if head[4:12] in (b"ftypavif", b"ftypavis"):
+        return "image/avif"
+    ctype = (content_type or "").split(";")[0].strip().lower()
+    if ctype.startswith("image/"):
+        return ctype
+    return ""
+
+
+def _referer_for(url: str) -> str:
+    host = (urlparse(url).netloc or "").lower()
+    for suffix, referer in IMAGE_REFERERS:
+        if host == suffix or host.endswith("." + suffix):
+            return referer
+    return ""
+
+
+def _download_image(url: str, limit: int) -> tuple[bytes, str, str]:
+    """下载图片并校验确实是图片；返回 (raw, mime, error)。"""
+    try:
+        import requests
+    except ImportError:
+        return b"", "", "缺少 requests，无法下载图片"
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+        ),
+        "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+    }
+    referer = _referer_for(url)
+    if referer:
+        headers["Referer"] = referer
+    attempts = [headers]
+    if referer:
+        plain = {k: v for k, v in headers.items() if k != "Referer"}
+        attempts.append(plain)
+    last_error = ""
+    for attempt_headers in attempts:
+        try:
+            response = requests.get(url, timeout=20, stream=True, headers=attempt_headers)
+            status = int(getattr(response, "status_code", 0) or 0)
+            if status >= 400:
+                last_error = f"HTTP {status}"
+                continue
+            chunks, total = [], 0
+            for chunk in response.iter_content(65536):
+                total += len(chunk)
+                if total > limit:
+                    return b"", "", f"图片超过 {limit} 字节上限"
+                chunks.append(chunk)
+            raw = b"".join(chunks)
+            mime = _sniff_image(raw, response.headers.get("Content-Type") or "")
+            if not mime:
+                last_error = (
+                    f"返回的不是图片（{(response.headers.get('Content-Type') or 'unknown').split(';')[0]}）"
+                )
+                continue
+            return raw, mime, ""
+        except Exception as exc:  # noqa: BLE001
+            last_error = f"{type(exc).__name__}: {exc}"
+    return b"", "", last_error or "下载失败"
+
+
 def to_data_uri(ref: str, max_bytes: int | None = None) -> tuple[str, str]:
     """把图片引用转成 data URI；返回 (uri, error)。"""
     limit = int(max_bytes or _SETTINGS.get("max_bytes", 4_000_000))
@@ -83,23 +175,9 @@ def to_data_uri(ref: str, max_bytes: int | None = None) -> tuple[str, str]:
             ref = ref[1:]
 
     if ref.startswith("http://") or ref.startswith("https://"):
-        try:
-            import requests
-        except ImportError:
-            return "", "缺少 requests，无法下载图片"
-        try:
-            response = requests.get(ref, timeout=20, stream=True, headers={"User-Agent": "Mozilla/5.0 dsh-agent"})
-            response.raise_for_status()
-            chunks, total = [], 0
-            for chunk in response.iter_content(65536):
-                total += len(chunk)
-                if total > limit:
-                    return "", f"图片超过 {limit} 字节上限"
-                chunks.append(chunk)
-            mime = (response.headers.get("Content-Type") or "").split(";")[0].strip()
-        except Exception as exc:
-            return "", f"{type(exc).__name__}: {exc}"
-        raw = b"".join(chunks)
+        raw, mime, error = _download_image(ref, limit)
+        if error:
+            return "", error
     else:
         path = Path(ref).expanduser()
         if not path.exists():
@@ -107,20 +185,9 @@ def to_data_uri(ref: str, max_bytes: int | None = None) -> tuple[str, str]:
         if path.stat().st_size > limit:
             return "", f"图片超过 {limit} 字节上限"
         raw = path.read_bytes()
-        mime = mimetypes.guess_type(str(path))[0] or ""
-
-    if not mime.startswith("image/"):
-        head = raw[:12]
-        if head.startswith(b"\x89PNG"):
-            mime = "image/png"
-        elif head.startswith(b"\xff\xd8"):
-            mime = "image/jpeg"
-        elif head[:4] == b"RIFF":
-            mime = "image/webp"
-        elif head[:3] == b"GIF":
-            mime = "image/gif"
-        else:
-            mime = "image/png"
+        mime = _sniff_image(raw, mimetypes.guess_type(str(path))[0] or "")
+        if not mime:
+            return "", "文件不是有效图片"
 
     return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}", ""
 
@@ -179,17 +246,28 @@ def _handle_attach(args: dict, ctx) -> ToolResult:
     if not refs:
         return ToolResult(ok=False, error="需要图片链接或本地路径")
 
-    lines, payload = [], []
+    lines, payload, failures = [], [], []
     for ref in refs:
         uri, error = to_data_uri(ref)
         if error:
+            failures.append(f"{ref}：{error}")
             lines.append(f"{ref} 失败：{error}")
             continue
         payload.append({"ref": ref, "chars": len(uri)})
         if ref not in ctx.images:
             ctx.images.append(ref)
         lines.append(f"{ref} 已读入（{len(uri) // 1024} KB）")
-    return ToolResult(ok=bool(payload), content="；".join(lines), data={"images": payload, "refs": refs})
+    if not payload:
+        return ToolResult(
+            ok=False,
+            error="图片读取失败：" + "；".join(failures)[:300],
+            content="\n".join(lines),
+            data={"images": payload, "refs": refs, "errors": failures},
+        )
+    content = "；".join(lines)
+    if failures:
+        content += "\n（部分图片读取失败：" + "；".join(failures)[:200] + "）"
+    return ToolResult(ok=True, content=content, data={"images": payload, "refs": refs, "errors": failures})
 
 
 def tools() -> list[ToolSpec]:
