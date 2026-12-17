@@ -102,7 +102,41 @@ check("PDF 排在前面", urls and urls[0].endswith(".pdf"), str(urls))
 empty_links = fetch_impl._doc_links("<html><body>纯文本</body></html>", "https://a.example.com/")
 check("无链接页面返回空", empty_links == [], str(empty_links))
 
-# ---------------------------------------------------------------- 5. 答案侧规则
+# ---------------------------------------------------------------- 7. 多方向并行 + 换条路钩子
+dirs = search_impl.plan_directions(LONG_Q)
+labels = [label for label, _q in dirs]
+check("多方向拆分 3-4 路", 3 <= len(dirs) <= 4, str(dirs))
+check("方向含主体子任务", "主体" in labels, str(labels))
+check("方向含时点子任务", "时点" in labels, str(labels))
+fin_dirs = search_impl.plan_directions(FIN_Q)
+fin_labels = [label for label, _q in fin_dirs]
+check("文件型问句产出原始文件方向", "原始文件" in fin_labels, str(fin_labels))
+check("方向内查询不重复", len({q for _l, q in dirs}) == len(dirs), str(dirs))
+
+from plugins import web_search as web_search_mod  # noqa: E402
+
+check("首次命中不插入钩子", web_search_mod._route_hint("某实体", True, 0, False) == "", "")
+first_miss = web_search_mod._route_hint("某实体", False, 1, False)
+check("单次未命中给换条路提示", "换条路提示" in first_miss, first_miss[:40])
+deep_miss = web_search_mod._route_hint("某实体", False, 2, False)
+check("连续未命中升级为换条路钩子", "换条路钩子" in deep_miss and "连续 2 次" in deep_miss, deep_miss[:40])
+repeat_hint = web_search_mod._route_hint("某实体", True, 0, True)
+check("重复查询被点名提醒", "又搜了一遍" in repeat_hint, repeat_hint[:40])
+
+# 钩子状态挂在 trace.counters 上：空手一次 streak=1，命中后归零
+class _Ctx:
+    class trace:
+        counters = {}
+
+
+ctx = _Ctx()
+s1, r1 = web_search_mod._hook_state(ctx, "甲", False)
+s2, r2 = web_search_mod._hook_state(ctx, "甲", False)
+s3, r3 = web_search_mod._hook_state(ctx, "乙", True)
+check("空手计数递增且识别重复查询", s1 == 1 and s2 == 2 and r1 is False and r2 is True, str((s1, s2, r1, r2)))
+check("命中后连续空手计数归零", s3 == 0 and r3 is False, str((s3, r3)))
+
+# ---------------------------------------------------------------- 8. 答案侧规则
 check("该有数字却没数字判为弱答案", agent_mod._weak_answer("材料中没有相关内容", "数量是多少"), "")
 check("有数字的答案不算弱", not agent_mod._weak_answer("共 21,477 个", "回答数是多少"), "")
 check("非数值题不因缺数字判弱", not agent_mod._weak_answer("某大学大一学生", "提出者是谁"), "")

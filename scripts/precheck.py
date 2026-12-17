@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -151,8 +152,18 @@ def check_trace(path: Path) -> tuple[bool, str]:
     return True, f"{len(records)} 行 / {tools} 次工具调用"
 
 
+def agent_entry() -> str:
+    """挑当前系统真正能执行的入口：Linux/macOS 用 dsh-agent，Windows 用 dsh.cmd。"""
+    candidates = ["dsh-agent", "dsh.cmd"] if os.name != "nt" else ["dsh.cmd", "dsh-agent"]
+    for name in candidates:
+        path = ROOT / name
+        if path.exists() and (os.name == "nt" or os.access(path, os.X_OK)):
+            return str(path)
+    return str(ROOT / candidates[0])
+
+
 def protocol_check(baseurl: str, key: str, question: str) -> None:
-    cmd = [str(ROOT / "dsh.cmd"), "--baseurl", baseurl, "--key", key, "prompt", question]
+    cmd = [agent_entry(), "--baseurl", baseurl, "--key", key, "prompt", question]
     started = time.time()
     proc = run(cmd, timeout=400)
     elapsed = round(time.time() - started, 1)
@@ -185,14 +196,27 @@ def protocol_check(baseurl: str, key: str, question: str) -> None:
 
 
 def missing_key_check(baseurl: str) -> None:
-    cmd = [str(ROOT / "dsh.cmd"), "--baseurl", baseurl, "prompt", "1+1 等于几？"]
+    cmd = [agent_entry(), "--baseurl", baseurl, "prompt", "1+1 等于几？"]
     proc = run(cmd, timeout=240)
     stderr = proc.stderr or ""
     check("缺凭证时明确报缺少 DSH_BENCH_KEY", "DSH_BENCH_KEY" in stderr, stderr[-120:])
     check("缺凭证时不会误用 .env 里的 Key", "缺少环境变量" in stderr or "缺少" in stderr, stderr[-120:])
 
 
+def ensure_runtime() -> None:
+    """缺解析依赖时自动切到项目虚拟环境，避免用系统解释器跑出自检假失败。"""
+    try:
+        import lxml  # noqa: F401
+        return
+    except ImportError:
+        pass
+    venv_py = ROOT / ".venv" / ("Scripts/python.exe" if os.name == "nt" else "bin/python")
+    if venv_py.exists() and Path(sys.executable).resolve() != venv_py.resolve():
+        os.execv(str(venv_py), [str(venv_py), str(Path(__file__).resolve()), *sys.argv[1:]])
+
+
 def main() -> int:
+    ensure_runtime()
     parser = argparse.ArgumentParser()
     parser.add_argument("--baseurl", default="https://api.deepseek.com/v1")
     parser.add_argument("--key", default="")

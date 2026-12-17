@@ -26,6 +26,48 @@ def setup(settings: dict) -> None:
         os.environ.setdefault("DSH_SEARCH_CACHE_TTL", str(ttl))
 
 
+def _hook_state(ctx, query: str, ok: bool) -> tuple[int, bool]:
+    """记录每题累计的检索尝试与连续空手次数（存在 trace.counters 里，逐题清零）。"""
+    counters = getattr(getattr(ctx, "trace", None), "counters", None)
+    if not isinstance(counters, dict):
+        return 0, False
+    repeated = bool(query) and counters.get("last_search_query") == query
+    counters["search_attempts"] = int(counters.get("search_attempts") or 0) + 1
+    counters["search_miss_streak"] = (
+        0 if ok else int(counters.get("search_miss_streak") or 0) + 1
+    )
+    counters["last_search_query"] = query
+    return int(counters["search_miss_streak"]), repeated
+
+
+def _route_hint(query: str, ok: bool, streak: int, repeated: bool) -> str:
+    """换条路钩子：多轮没命中时在工具返回里提示换思路。
+
+    只给「换写法/换主体/换来源类型」这类通用方向，不指定去哪个站点、也不给答案；
+    提示由工具自己挂在结果前面，不写进系统提示词，避免对具体题目做定向注入。
+    """
+    if ok and not repeated and streak == 0:
+        return ""
+    parts: list[str] = []
+    if repeated:
+        parts.append(f"「{query[:30]}」刚搜过又搜了一遍，结果不会变，换一个新查询。")
+    if not ok and streak >= 2:
+        parts.append(
+            f"【换条路钩子】已连续 {streak} 次没有可用结果，停用当前思路："
+            "重读题干核对实体名和要查的字段有没有拆错；换一种完全不同的检索角度——"
+            "换写法（全称/简称/别名/英文/拼音/繁体）、换主体（改查事件/作品/机构/作品名）、"
+            "换来源类型（官方公告/百科/新闻/论坛/原始文件），或去掉限定词只留 2-8 字主体名再搜。"
+        )
+    elif not ok:
+        parts.append(
+            "【换条路提示】这次没命中：把查询缩成 2-8 字主体名单独搜，"
+            "或换同义写法/英文/繁体/换来源类型再试；别在原句上反复重搜。"
+        )
+    elif repeated:
+        parts.append("可换个角度核对：换来源类型或换关键词，不要重复同一查询。")
+    return " ".join(parts)
+
+
 def _handle(args: dict, ctx) -> ToolResult:
     query = (args.get("query") or ctx.query or "").strip()
     if not query:
@@ -36,23 +78,24 @@ def _handle(args: dict, ctx) -> ToolResult:
     timeout = float(args.get("timeout") or _SETTINGS.get("timeout") or 12)
 
     report = search_impl.search(query, limit=limit, backends=backends, timeout=timeout)
+    streak, repeated = _hook_state(ctx, query, bool(report.get("ok")))
+    hook = _route_hint(query, bool(report.get("ok")), streak, repeated)
+
     if not report.get("ok"):
         # 跑题结果已被过滤成空：直接告诉模型换什么词，别再让它拿"没有结果"去猜
         if report.get("offtopic"):
             primary = report.get("primary") or ""
             hint = f"这批结果都没命中主体「{primary}」，已全部丢弃。" if primary else "这批结果疑似跑题，已全部丢弃。"
-            return ToolResult(
-                ok=False,
-                error=hint + "请改用 2-8 个字的实体名单独重搜（不要带属性词），拿到页面后再补细节。",
-                data={"report": report},
-            )
-        return ToolResult(
-            ok=False,
-            error="；".join(report.get("errors") or ["没有结果"]),
-            data={"report": report},
-        )
+            error = hint + "请改用 2-8 个字的实体名单独重搜（不要带属性词），拿到页面后再补细节。"
+        else:
+            error = "；".join(report.get("errors") or ["没有结果"])
+        if hook:
+            error = f"{error}\n{hook}"
+        return ToolResult(ok=False, error=error, data={"report": report})
 
     lines = [f"共 {len(report['results'])} 条（{search_impl.describe_backends(report)}）"]
+    if hook:
+        lines.append(hook)
     if report.get("retried"):
         # 检索层自己把长问句换成了短查询：告诉模型一声，避免它以为原查询也命中了
         lines.append(f"（原查询没有可用结果，已自动改用「{report['retried']}」重搜）")
@@ -73,7 +116,7 @@ def _handle(args: dict, ctx) -> ToolResult:
             f"{index}. {tag}{item['title']} [{'/'.join(item.get('sources', []))}]\n"
             f"   {item['url']}\n   {' '.join((item.get('snippet') or '').split())[:340]}"
         )
-    return ToolResult(ok=True, content="\n".join(lines)[:2600], data={"report": report})
+    return ToolResult(ok=True, content="\n".join(lines)[:2800], data={"report": report})
 
 
 def tools() -> list[ToolSpec]:

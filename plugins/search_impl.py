@@ -58,8 +58,8 @@ AUTHORITY_SUFFIXES = (
 AUTHORITY_HOSTS = (
     "who.int", "un.org", "unesco.org", "worldbank.org", "imf.org", "oecd.org",
     "wipo.int", "iso.org", "iec.ch", "itu.int", "bipm.org", "ietf.org", "w3.org",
-    "rfc-editor.org", "hkexnews.hk", "sec.gov", "nber.org", "nature.com", "sciencedirect.com",
-    "zh.wikipedia.org", "baike.baidu.com",
+    "rfc-editor.org", "nber.org", "nature.com", "sciencedirect.com",
+    "zh.wikipedia.org", "en.wikipedia.org",
 )
 
 # 二段检索：首轮结果里某个权威站点出现 ≥2 次，说明它很可能就是这个题目的权威出处，
@@ -226,7 +226,7 @@ def keyword_query(query: str, limit: int = 48) -> str:
 
 
 def _strip_attr(run: str) -> str:
-    """去掉串尾的属性词：「赵泠回答」→「赵泠」，「上市开支」→「上市」。
+    """去掉串尾的属性词：「某甲回答」→「某甲」，「营业开支」→「营业」。
 
     中文没有分词，题干「实体+属性」会粘成一串；只削尾部的属性词，
     不动开头，避免把实体名削坏（两字以内不再削）。
@@ -300,6 +300,58 @@ def expand_queries(query: str) -> list[str]:
     return variants[:3]
 
 
+def plan_directions(query: str) -> list[tuple[str, str]]:
+    """把一次检索拆成 3-4 个并行的「方向子任务」（总分总架构）。
+
+    主流程把题干拆成多个方向，各方向独立并行检索；某个方向空手就整条丢弃，
+    最后统一 RRF 融合成一份结果——和「多个子代理并行爬、爬不到就放弃该子代理、
+    最后汇总」是同一套逻辑。方向只按问句形状和通用改写规则生成（不指定站点、
+    不预置答案路径），所以对随机下发的题目都成立。
+    """
+    base = expand_queries(query)
+    if not base:
+        return []
+    cleaned = keyword_query(query)
+    anchor = asof_anchor(query)
+    stamp = ""
+    if anchor:
+        year, month = anchor
+        stamp = f"{year}年{month}月" if month else f"{year}年"
+
+    directions: list[tuple[str, str]] = []
+    seen: set[str] = set()
+
+    def add(label: str, value: str) -> None:
+        value = _clean(value).strip()
+        key = value.lower()
+        if not value or key in seen:
+            return
+        seen.add(key)
+        directions.append((label, value))
+
+    for position, item in enumerate(base):
+        if position == 0:
+            label = "原句"
+        elif "filetype:pdf" in item.lower():
+            label = "原始文件"
+        elif stamp and stamp in item:
+            label = "时点"
+        elif cleaned and item == cleaned:
+            label = "关键词"
+        else:
+            label = "变体"
+        add(label, item)
+
+    # 主体方向：只搜实体名本身。中文引擎对带属性词的长查询容易退化，
+    # 短实体名往往一击命中（纯通用规律，与具体题目无关）。
+    for name in _candidates(cleaned or query)[:2]:
+        if len(name) >= 2:
+            add("主体", name)
+            break
+
+    return directions[:4]
+
+
 def _expand_by_shape(query: str) -> list[str]:
     """按题型补定向查询（财务科目、溯源、履历、时点）。
 
@@ -310,7 +362,7 @@ def _expand_by_shape(query: str) -> list[str]:
     if not original:
         return []
 
-    # 财务科目类：某科目（上市开支、发行费用、归母净利润…）的具体金额只写在
+    # 财务科目类：某科目（开支、费用、营收、利润…）的具体金额只写在
     # 交易所公告和年报/中报 PDF 里，新闻稿通常只写大盘数字。追加一条限定 PDF
     # 的查询，比在新闻稿里反复换词更容易命中原始报表。
     if any(
@@ -1127,8 +1179,11 @@ def search(
     chosen = normalise_backends(
         backends if backends is not None else os.environ.get("DSH_SEARCH_BACKENDS")
     )
-    queries = expand_queries(query)
     fresh = is_fresh_query(query)
+    # 总分总：主流程把题干拆成 3-4 个并行方向（原句/关键词/时点/主体/原始文件），
+    # 每个方向像一名子代理各自去查；空手的方向在融合时自动被丢弃，最后汇总去重。
+    directions = plan_directions(query)
+    queries = [item for _label, item in directions] or expand_queries(query)
 
     cache_key = (query, limit, tuple(chosen), fresh)
     if use_cache:
@@ -1224,13 +1279,23 @@ def search(
                 offtopic = False
                 reports.update(reports2)
                 queries = queries + [candidate]
+                directions.append(("重试", candidate))
+                for name, mapping in (raw2 or {}).items():
+                    raw.setdefault(name, {}).update(mapping)
                 errors.extend(errors2)
                 break
+
+    # 每个方向的命中数：空手方向就是「没爬到的子代理」，在融合时已自然丢弃
+    direction_report = []
+    for label, dq in directions:
+        hits = sum(len(raw.get(name, {}).get(dq, [])) for name in chosen)
+        direction_report.append({"label": label, "query": dq, "count": hits, "ok": hits > 0})
 
     payload = {
         "ok": bool(results),
         "query": query,
         "queries": queries,
+        "directions": direction_report,
         "fresh": fresh,
         "primary": primary,
         "results": results,
