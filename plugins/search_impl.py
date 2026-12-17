@@ -48,7 +48,10 @@ DDG_URL = "https://html.duckduckgo.com/html/"
 DEFAULT_BACKENDS = "bocha,tavily,bing,bing-global"
 
 # 字典/字词类站点：只用来识别「引擎把长查询拆成单字」这种退化，不参与排序权重。
-DICT_HOSTS = ("zdic.net", "hanyuguoxue.com", "guoxuedashi.net", "zdic.com", "cidianwang.com")
+DICT_HOSTS = (
+    "zdic.net", "hanyuguoxue.com", "guoxuedashi.net", "zdic.com", "cidianwang.com",
+    "iciba.com", "cambridge.org", "dictionary.cambridge.org", "youdao.com",
+)
 DICT_TITLE_MARKS = ("（汉语", "(汉语", "（漢語", "汉语汉字", "汉语文字", "汉字）", "漢典", "词典网")
 
 # 权威站点判定：只看域名特征，与题目领域无关。
@@ -314,6 +317,25 @@ def _strip_attr(run: str) -> str:
     return text
 
 
+# 引号里的整体专名（「微博博主『某某』」「频道 @xxx」「账号“X”」）：
+# 这类名字常被拆成通用词去搜——中文名被切成单字、英文名撞上词典释义。
+# 括号内的内容必须作为一个不可分割的实体整体参与检索。
+_QUOTED_NAME_RE = re.compile(
+    r"[「『“\"']([^」』”\"']{2,40})[」』”\"']"
+)
+
+
+def quoted_names(text: str) -> list[str]:
+    """取出题干里被引号整体标注的专名，按出现顺序去重。"""
+    found: list[str] = []
+    for match in _QUOTED_NAME_RE.finditer(text or ""):
+        name = match.group(1).strip(" ，。；：、,.;:·-—_")
+        # 纯数字/纯符号不是名字；太长的整句也不是（那是引用而非专名）
+        if 2 <= len(name) <= 24 and re.search(r"[A-Za-z\u4e00-\u9fff]", name) and name not in found:
+            found.append(name)
+    return found
+
+
 def _candidates(text: str) -> list[str]:
     """从（已压成关键词的）题干里取实体候选，按「像实体」的程度排序。
 
@@ -323,6 +345,12 @@ def _candidates(text: str) -> list[str]:
     """
     text = text or ""
     scored: list[tuple[int, int, str]] = []
+    # 引号专名整体优先（最高权重、最靠前），且不再把内部英文单词单独拆出来。
+    # 只由「有无引号」这一标点形状触发，与具体名字无关。
+    named = quoted_names(text)
+    for position, name in enumerate(named):
+        scored.append((6, position, name))
+        text = text.replace(name, " ")
     for token in re.findall(r"[A-Za-z][A-Za-z0-9._+-]{1,}", text):
         scored.append((3, 0, token.lower()))
     for match in re.finditer(r"[\u4e00-\u9fff]+", text):
@@ -389,6 +417,19 @@ def _wants_list_task(query: str) -> bool:
 
 def _wants_image_task(query: str) -> bool:
     return bool(_IMAGE_TASK_RE.search(query or ""))
+
+
+# 极值定位题：问「获赞最高/播放量最高的那条是什么领域」，答案来自单条极值条目，
+# 不是列表计数。和「共多少条」的计数题不同，要打开具体条目看内容再判断。
+_EXTREME_ITEM_RE = re.compile(
+    r"获赞最高|点赞最多|播放量最高|播放最多|观看最多|热度最高|最受欢迎|"
+    r"最高赞|最多赞|赞最多|排名第一的(?:回答|视频|作品|帖子)",
+    re.I,
+)
+
+
+def _wants_extreme_item(query: str) -> bool:
+    return bool(_EXTREME_ITEM_RE.search(query or ""))
 
 
 # 指定来源题：题干点名了要去某个官网/主页/频道/账号查，而不是问一个泛事实。
@@ -467,9 +508,22 @@ def plan_directions(query: str, original: str = "") -> list[tuple[str, str]]:
     specialized = False
     search_text = f"{query} {original}"
     handle = _HANDLE_RE.search(search_text)
+    named = quoted_names(search_text)
     if handle:
         # @账号是平台上的唯一标识：原样检索比把账号拆成普通词命中率高得多。
         add("账号", f"@{handle.group(1)}")
+        specialized = True
+    elif named:
+        # 引号标注的专名（博主名/账号名/作品名）整体检索：
+        # 拆成单字或拼音会撞上词典页/同名品牌，整体反而是最精确的键。
+        add("专名", named[0])
+        if len(named) > 1:
+            add("专名2", named[1])
+        specialized = True
+    elif _wants_extreme_item(search_text) and cleaned:
+        # 极值题要命中「按赞/播放排序」的条目页，而不是泛泛的账号简介：
+        # 加一条排序方向，让结果里出现能点进去的具体条目。
+        add("极值", _clean(f"{cleaned} 最高 热门"))
         specialized = True
     elif _wants_list_task(search_text) and cleaned:
         add("列表", _clean(f"{cleaned} 列表 通知"))

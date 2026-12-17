@@ -27,6 +27,16 @@ _LIST_Q_RE = re.compile(
     re.I,
 )
 _DATE_RE = re.compile(r"(20\d{2})[-/年.](\d{1,2})")
+# 极值定位题：找单条最高赞/最高播放条目的内容，不是数列表
+_EXTREME_RE = re.compile(
+    r"获赞最高|点赞最多|播放量最高|播放最多|观看最多|热度最高|最受欢迎|"
+    r"最高赞|最多赞|赞最多|排名第一的(?:回答|视频|作品|帖子)",
+    re.I,
+)
+
+
+def _wants_extreme(query: str) -> bool:
+    return bool(_EXTREME_RE.search(query or ""))
 
 
 def _wants_image(query: str) -> bool:
@@ -120,6 +130,12 @@ def _handle(args: dict, ctx) -> ToolResult:
             hint = "本页正文图片（问题问到图里内容时用 attach_image 读这些地址再回答）："
         body = f"{body}\n\n{hint}\n{rows}"
 
+    if _wants_extreme(query):
+        body = (
+            f"{body}\n\n极值定位钩子：本题问的是「最高赞/最高播放/排名第一」那一条的内容，"
+            "不要用账号简介或频道定位去猜领域。先按赞数/播放量/榜位找到那一条具体条目，"
+            "打开它读正文，再回答题干问的字段；本页若只列条目，请抓其中排第一的那一条详情。"
+        )
     if _wants_list(query) and _looks_like_list_page(page):
         hint = (
             "这是列表/归档页钩子：不要只答第一条或凭搜索摘要计数。"
