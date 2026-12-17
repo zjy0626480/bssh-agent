@@ -122,6 +122,15 @@ def _handle(args: dict, ctx) -> ToolResult:
             f"{index}. {tag}{item['title']} [{'/'.join(item.get('sources', []))}]\n"
             f"   {item['url']}\n   {' '.join((item.get('snippet') or '').split())[:340]}"
         )
+    # 时点快照钩子：题干带截止日、问累计数/排名时，提醒模型当前页面值可能已变，
+    # 要核对指定日的快照。钩子挂在工具返回里，不写进系统提示词，避免定向注入。
+    original_q = getattr(ctx, "query", "") or ""
+    if search_impl.wants_snapshot(original_q):
+        lines.append(
+            "【时点提醒】这题问的是「截至某日」的快照值，实时页面可能已经变化。"
+            "若结果里有具体页面的网址，可用网页存档工具按该日期取历史快照核对；"
+            "有多个带日期的数值时，取与题干日期最接近的那个，别用当前值代替。"
+        )
     return ToolResult(ok=True, content="\n".join(lines)[:2800], data={"report": report})
 
 

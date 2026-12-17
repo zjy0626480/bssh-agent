@@ -110,7 +110,8 @@ check("无链接页面返回空", empty_links == [], str(empty_links))
 # ---------------------------------------------------------------- 7. 多方向并行 + 换条路钩子
 dirs = search_impl.plan_directions(LONG_Q)
 labels = [label for label, _q in dirs]
-check("多方向拆分 3-4 路", 3 <= len(dirs) <= 4, str(dirs))
+# 快照型题（截止日+累计数）会额外展开前后各一天的日期方向，上限放宽到 7
+check("多方向拆分 3-7 路", 3 <= len(dirs) <= 7, str(dirs))
 check("方向含主体子任务", "主体" in labels, str(labels))
 check("方向含时点子任务", "时点" in labels, str(labels))
 fin_dirs = search_impl.plan_directions(FIN_Q)
@@ -276,6 +277,123 @@ try:
 finally:
     fetch_impl.fetch = _orig_fetch
 check("web_fetch 回填页内图片地址", "attach_image" in wf_result.content and "data-table.png" in wf_result.content, wf_result.content[-160:])
+
+# ---------------------------------------------------------------- 10. 截止日快照加固
+SNAP_Q = "截至 2026年12月9日，某平台大V一共回答了多少个问题？"
+check(
+    "识别快照型问题（截止日+累计数）",
+    search_impl.wants_snapshot(SNAP_Q),
+    SNAP_Q,
+)
+check(
+    "普通事实题不算快照型",
+    not search_impl.wants_snapshot("北京中轴线是哪年列入世界遗产名录的"),
+    "",
+)
+check(
+    "有截止日但非累计字段不算快照型",
+    not search_impl.wants_snapshot("截至2026年12月，某标准的编号是多少"),
+    "",
+)
+check(
+    "无截止日不算快照型",
+    not search_impl.wants_snapshot("某平台大V一共回答了多少个问题"),
+    "",
+)
+check(
+    "识别 agent 侧快照型",
+    agent_mod._wants_snapshot(SNAP_Q),
+    "",
+)
+variants = search_impl.asof_date_variants(SNAP_Q)
+check(
+    "日期变体含精确日及前后各一天",
+    variants == ["2026年12月8日", "2026年12月9日", "2026年12月10日"],
+    str(variants),
+)
+check(
+    "跨月边界日期变体正确",
+    search_impl.asof_date_variants("截至2026年1月1日累计用户数")
+    == ["2025年12月31日", "2026年1月1日", "2026年1月2日"],
+    str(search_impl.asof_date_variants("截至2026年1月1日累计用户数")),
+)
+check(
+    "只给年月时无逐日变体",
+    search_impl.asof_date_variants("截至2026年12月累计用户数") == [],
+    str(search_impl.asof_date_variants("截至2026年12月累计用户数")),
+)
+snap_dirs = search_impl.plan_directions(SNAP_Q, SNAP_Q)
+check(
+    "快照题方向含时点邻近变体",
+    any(label == "时点邻近" for label, _q in snap_dirs),
+    str(snap_dirs),
+)
+check(
+    "快照题方向上限放宽到 7",
+    len(snap_dirs) <= 7,
+    str(len(snap_dirs)),
+)
+plain_dirs = search_impl.plan_directions("北京中轴线是哪年列入名录的", "北京中轴线是哪年列入名录的")
+check(
+    "普通题方向不含时点邻近",
+    all(label != "时点邻近" for label, _q in plain_dirs),
+    str(plain_dirs),
+)
+check(
+    "普通题方向仍限 5 路（不多烧额度）",
+    len(plain_dirs) <= 5,
+    str(len(plain_dirs)),
+)
+snap_notes = agent_mod._synth_notes(SNAP_Q)
+check(
+    "快照题汇总追加时点口径",
+    "时点口径" in snap_notes and "实时值" in snap_notes,
+    snap_notes[:80],
+)
+check(
+    "普通题不追加时点口径",
+    "时点口径" not in agent_mod._synth_notes("某电影是哪年上映的"),
+    "",
+)
+
+# 存档工具解析（mock，不联网）
+from plugins import web_archive as web_archive_mod  # noqa: E402
+from datetime import date as _date  # noqa: E402
+
+check("存档日期解析-横杠", web_archive_mod._parse_date("2026-12-09") == _date(2026, 12, 9), "")
+check("存档日期解析-中文", web_archive_mod._parse_date("2026年12月8日") == _date(2026, 12, 8), "")
+check("存档日期解析-紧凑", web_archive_mod._parse_date("20261210") == _date(2026, 12, 10), "")
+check("存档日期解析-无日期", web_archive_mod._parse_date("没有日期") is None, "")
+
+
+class _FakeResp:
+    def __init__(self, rows):
+        self._rows = rows
+
+    def raise_for_status(self):
+        pass
+
+    def json(self):
+        return self._rows
+
+
+_rows = [
+    ["timestamp", "original", "statuscode"],
+    ["20261209010101", "https://x.example.com/p", "200"],
+    ["20261207030303", "https://x.example.com/p", "200"],
+    ["20261211020202", "https://x.example.com/p", "200"],
+]
+_orig_get = web_archive_mod.requests.get
+try:
+    web_archive_mod.requests.get = lambda *a, **k: _FakeResp(_rows)
+    snaps = web_archive_mod._cdx_snapshots("https://x.example.com/p", _date(2026, 12, 9), 5)
+finally:
+    web_archive_mod.requests.get = _orig_get
+check(
+    "存档快照按与目标日距离排序",
+    bool(snaps) and snaps[0][0].startswith("20261209") and len(snaps) == 3,
+    str(snaps),
+)
 
 # ---------------------------------------------------------------- 汇总
 passed = sum(1 for _name, ok, _detail in results if ok)

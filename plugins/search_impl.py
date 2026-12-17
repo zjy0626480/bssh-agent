@@ -24,10 +24,12 @@
 from __future__ import annotations
 
 import base64
+import calendar
 import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import date, timedelta
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlsplit, urlunsplit
 
@@ -218,6 +220,54 @@ def asof_stamp(query: str) -> str:
     return f"{year}年"
 
 
+# 快照型问题：题干带截止日，且问的是"某个时点的累计数/排名/占比"这类会随时间
+# 变动、必须取指定日期当时值的字段。只有这类题才需要"精确到日的历史快照"，
+# 普通事实题（某作品上映年份、某标准编号）不随时点变化，多日期变体纯属浪费额度。
+_SNAPSHOT_FIELD_RE = re.compile(
+    r"回答数|回答了|回答过|共计回答|回答问题|粉丝|关注者|关注数|获赞|赞同|点赞|"
+    r"收藏|关注量|阅读量|播放量|下载量|引用量|被引|排名|名次|上榜|榜单|"
+    r"第几|多少[个人条项部家]|总数|累计|总共|一共|共有|现有|已有|达到|"
+    r"用户数|会员数|注册数|发行量|销量|销量|人口|人数|数量"
+)
+
+
+def wants_snapshot(query: str) -> bool:
+    """题干是否「截止某日 + 时点快照型字段」（回答数/粉丝/排名/累计…）。
+
+    纯问句形状判断，不含任何实体。只有这类题才会因"实时值 ≠ 指定日快照值"失分，
+    才值得为它并行展开多个日期变体去碰存档页/统计页。
+    """
+    found = ASOF_RE.search(query or "")
+    if not found:
+        return False
+    # 去掉时点脚手架后看字段词，避免"截至"本身被误判
+    rest = ASOF_RE.sub(" ", query or "")
+    return bool(_SNAPSHOT_FIELD_RE.search(rest))
+
+
+def asof_date_variants(query: str, span: int = 1) -> list[str]:
+    """快照型题的日期变体：精确日及前后各 span 天的完整日期戳。
+
+    历史存档页的采集日常常与统计日差一两天（比如"12月9日的数据"记在
+    12月8日或10日的快照里），只搜精确日会落空。这里按题干给出的精确日
+    生成相邻日期戳，交给并行检索去碰运气——是通用的日历运算，不针对任何
+    具体题目或站点。题干只给到月/年时返回空串列表（已有 asof_stamp 覆盖）。
+    """
+    found = ASOF_RE.search(query or "")
+    if not (found and found.group(1) and found.group(2) and found.group(3)):
+        return []
+    try:
+        year, month, day = int(found.group(1)), int(found.group(2)), int(found.group(3))
+        center = date(year, month, day)
+    except (ValueError, TypeError):
+        return []
+    result: list[str] = []
+    for offset in range(-span, span + 1):
+        shifted = center + timedelta(days=offset)
+        result.append(f"{shifted.year}年{shifted.month}月{shifted.day}日")
+    return result
+
+
 def keyword_query(query: str, limit: int = 48) -> str:
     """把自然语言问句压成搜索引擎友好的关键词串（纯规则，不调模型）。
 
@@ -357,6 +407,15 @@ def plan_directions(query: str, original: str = "") -> list[tuple[str, str]]:
             label = "变体"
         add(label, item)
 
+    # 快照型题的邻近日期方向：历史存档页的采集日常与题目统计日差一两天，
+    # 精确日那一趟（base 里的「时点」）落空时，前后各一天还能碰一碰。
+    # 只对「截止日 + 累计数/排名」这类题启用，普通事实题不额外耗检索额度。
+    if wants_snapshot(query) and cleaned:
+        for variant in asof_date_variants(query, span=1):
+            if variant == stamp:
+                continue  # 精确日已在 base 的「时点」方向里，不重复
+            add("时点邻近", _clean(f"{cleaned} {variant}"))
+
     # 原题方向：把题干整句（去图片/链接）也当一路独立检索。
     # 不同引擎偏好不同：有的吃短关键词，有的吃自然问句（实测长问句对部分后端召回更全）。
     orig_text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", original or "")
@@ -372,7 +431,8 @@ def plan_directions(query: str, original: str = "") -> list[tuple[str, str]]:
             add("主体", name)
             break
 
-    return directions[:5]
+    # 快照型题多留两个方向给邻近日期，其余题维持原来的 5 路上限（不额外烧额度）
+    return directions[:7 if wants_snapshot(query) else 5]
 
 
 # 财务问句的中英/简繁术语对照：港股与外资公司的公告、财报原文多是英文或繁体，
