@@ -44,6 +44,21 @@ USER_AGENT = (
 BING_CN_URL = "https://cn.bing.com/search"
 BING_GLOBAL_URL = "https://www.bing.com/search"
 DDG_URL = "https://html.duckduckgo.com/html/"
+# DuckDuckGo 在部分网络持续超时（每次白等十几秒），本轮熔断后直接跳过；
+# 与 Tavily 的失效熔断同一思路，只按进程存活、不跨题写盘。
+_DDG_GATE = {"dead_until": 0.0, "reason": ""}
+DDG_DEAD_TTL = 900.0
+
+
+def _ddg_dead_reason() -> str:
+    if _DDG_GATE["dead_until"] > time.time():
+        return f"DuckDuckGo 暂不可用（{_DDG_GATE['reason']}）"
+    return ""
+
+
+def _note_ddg_dead(reason: str = "超时不可达") -> None:
+    _DDG_GATE["dead_until"] = time.time() + DDG_DEAD_TTL
+    _DDG_GATE["reason"] = reason
 
 DEFAULT_BACKENDS = "bocha,firecrawl,tavily,bing,bing-global"
 
@@ -172,6 +187,30 @@ GENERIC_WORDS = frozenset({
     "提出", "首次", "最早", "这一", "这种", "这个", "那个", "其中", "关于", "说法", "名字",
     "截至", "截止", "目前", "现在", "当前", "当时", "期间", "当中", "之后", "之前", "以后",
     "以上", "以下", "分别", "以及", "还有", "就是", "是否", "为何", "怎么", "什么",
+})
+
+# 角色/平台/字段描述词：题干里用来说明「去哪个平台」「查谁的什么字段」，
+# 不指向具体实体。只从「实体候选」里剔除（跑题判定、主体方向、空手重搜用），
+# 不改写原始检索词。否则「知乎大V 王武帝 获赞最高」这类问句会把「获赞最高」
+# 或「知乎大」当成实体去重搜。
+_NON_ENTITY_WORDS = (
+    "粉丝互动榜", "互动榜", "排行榜", "榜单", "排名第一", "获赞最高", "点赞最多",
+    "播放量最高", "播放最多", "观看最多", "热度最高", "最受欢迎", "最高赞", "最多赞",
+    "个人主页", "视频页", "主页", "频道", "账号", "昵称", "年龄", "所在地", "学历",
+    "博主", "答主", "主播", "UP主", "up主", "大V", "大v", "网红", "创作者",
+    "微博", "知乎", "抖音", "快手", "小红书", "B站", "b站", "豆瓣", "贴吧", "YouTube",
+    "官方", "官网", "官方网站", "网站", "平台", "列表", "通知", "公告", "图片",
+    "图注", "公布", "标注", "公开", "找到", "统计", "排名", "获赞", "点赞",
+    "粉丝", "视频", "资料", "热门", "涉及", "学院",
+)
+_NON_ENTITY_RE = re.compile(
+    "|".join(re.escape(word) for word in sorted(_NON_ENTITY_WORDS, key=len, reverse=True)),
+    re.I,
+)
+# 英文检索词里的功能词与泛称，不是专名。
+_EN_STOPWORDS = frozenset({
+    "of", "the", "and", "in", "on", "for", "to", "a", "an", "with", "by", "at",
+    "from", "is", "are", "was", "were", "be", "it", "its", "this", "that",
 })
 
 # 提问词：中文问句的属性词通常在提问词之前，从这里截断比删词更稳
@@ -330,8 +369,13 @@ def quoted_names(text: str) -> list[str]:
     found: list[str] = []
     for match in _QUOTED_NAME_RE.finditer(text or ""):
         name = match.group(1).strip(" ，。；：、,.;:·-—_")
-        # 纯数字/纯符号不是名字；太长的整句也不是（那是引用而非专名）
-        if 2 <= len(name) <= 24 and re.search(r"[A-Za-z\u4e00-\u9fff]", name) and name not in found:
+        # 纯数字/纯符号不是名字；太长的整句也不是（那是引用而非专名）；
+        # 「视频」「主页」这类被引号括起来的页面标签是描述词，不是实体。
+        if not (2 <= len(name) <= 24 and re.search(r"[A-Za-z\u4e00-\u9fff]", name)):
+            continue
+        if len(_NON_ENTITY_RE.sub("", name).strip(" ，。；：、,.;:·-—_")) < 2:
+            continue
+        if name not in found:
             found.append(name)
     return found
 
@@ -350,11 +394,19 @@ def _candidates(text: str) -> list[str]:
     named = quoted_names(text)
     for position, name in enumerate(named):
         scored.append((6, position, name))
-        text = text.replace(name, " ")
+    # 引号里的页面标签（「视频」页）等也要抹掉，避免残留碎片被当成实体
+    text = _QUOTED_NAME_RE.sub(lambda m: " " * len(m.group(0)), text)
+    # 描述词按等长空格抹掉，保留后续 token 的位置顺序用于同分时排序
+    text = _NON_ENTITY_RE.sub(lambda m: " " * len(m.group(0)), text)
     for token in re.findall(r"[A-Za-z][A-Za-z0-9._+-]{1,}", text):
-        scored.append((3, 0, token.lower()))
+        lowered = token.lower()
+        if lowered in _EN_STOPWORDS:
+            continue
+        scored.append((3, 0, lowered))
     for match in re.finditer(r"[\u4e00-\u9fff]+", text):
         run = match.group(0).lstrip("年月日号第")
+        run = re.sub(r"^(?:进入|访问|打开|查看|查询|统计|请问|关于|对于|在|从|于|该|其)+", "", run)
+        run = re.sub(r"(?:的|中|里|上|下|页|条|项|等|在|时|后|前|吗|呢|吧|了)+$", "", run)
         cleaned = _strip_attr(run)
         if cleaned in GENERIC_WORDS or cleaned in ATTR_WORDS:
             continue
@@ -1030,7 +1082,14 @@ def _search_bing_global(
 def _search_duckduckgo(
     query: str, limit: int, timeout: float, fresh: bool = False
 ) -> list[dict]:
-    response = _get(DDG_URL, {"q": query, "kl": "cn-zh"}, timeout)
+    dead = _ddg_dead_reason()
+    if dead:
+        raise RuntimeError(dead)
+    try:
+        response = _get(DDG_URL, {"q": query, "kl": "cn-zh"}, timeout)
+    except requests.RequestException:
+        _note_ddg_dead("超时或连接失败")
+        raise
     tree = LH.fromstring(_decode_html(response.content, response.encoding))
     items: list[dict] = []
     for node in tree.xpath('//div[contains(@class, "result")]'):
@@ -1598,6 +1657,8 @@ def _parallel_search(
         """收下一个任务的结果/错误写入 raw 与 reports；超时未完成只记报告。"""
         elapsed = int((time.perf_counter() - started[(name, q)]) * 1000)
         if timed_out and not future.done():
+            if name == "duckduckgo":
+                _note_ddg_dead("连续等待超时")
             if q == queries[0]:
                 reports[name] = {
                     "ok": False,
@@ -1610,6 +1671,12 @@ def _parallel_search(
         try:
             items = future.result(timeout=0)
         except Exception as exc:  # 单个后端失败不影响整体
+            if name == "duckduckgo" and (
+                isinstance(exc, requests.Timeout)
+                or isinstance(exc, requests.ConnectionError)
+                or "timed out" in str(exc).lower()
+            ):
+                _note_ddg_dead("超时或连接失败")
             if q == queries[0]:
                 message = f"{type(exc).__name__}: {exc}"
                 errors.append(f"{name}: {message}")

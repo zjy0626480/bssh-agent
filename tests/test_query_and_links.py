@@ -67,6 +67,73 @@ check(
     str(search_impl._candidates("某人 回答数")),
 )
 
+# 角色/平台/字段描述词不是实体：空手重搜不能退化成「知乎大」「获赞最高」
+_named_q = "知乎大V 王武帝 获赞最高 回答"
+_named_cands = search_impl._candidates(search_impl.keyword_query(_named_q))
+check("候选剔除平台与字段描述词", _named_cands == ["王武帝"], str(_named_cands))
+check("主体词取真实实体", search_impl._primary_term(_named_q) == "王武帝", _named_cands and _named_cands[0])
+check(
+    "引号里的页面标签不当作专名",
+    search_impl.quoted_names("YouTube 频道 @NGCTaiwan 的「视频」页") == [],
+    str(search_impl.quoted_names("YouTube 频道 @NGCTaiwan 的「视频」页")),
+)
+_channel_q = "YouTube 频道 @NGCTaiwan 的「视频」页中，播放量最高的视频涉及什么领域？"
+check(
+    "频道题主体取账号而非页面词",
+    search_impl._primary_term(_channel_q) == "ngctaiwan",
+    search_impl._primary_term(_channel_q),
+)
+_douyin_q = "马王堆堆花🌸 抖音 年龄 所在地"
+check(
+    "平台与字段词不当主体",
+    search_impl._primary_term(_douyin_q) == "马王堆堆花",
+    search_impl._primary_term(_douyin_q),
+)
+
+# DuckDuckGo 持续超时：本轮熔断后直接跳过，不再每次白等十几秒
+import time as _time
+import requests as _requests
+
+_orig_get = search_impl._get
+_orig_ddg_gate = dict(search_impl._DDG_GATE)
+try:
+    search_impl._DDG_GATE.update({"dead_until": 0.0, "reason": ""})
+
+    def _ddg_timeout(*_a, **_k):
+        raise _requests.Timeout("timed out")
+
+    search_impl._get = _ddg_timeout
+    try:
+        search_impl._search_duckduckgo("测试", 5, 1.0)
+    except Exception:
+        pass
+    check(
+        "DuckDuckGo 超时后熔断",
+        bool(search_impl._ddg_dead_reason()),
+        str(search_impl._DDG_GATE),
+    )
+    _calls = {"n": 0}
+
+    def _ddg_should_skip(*_a, **_k):
+        _calls["n"] += 1
+        return []
+
+    search_impl._get = _ddg_should_skip
+    _skipped = False
+    try:
+        search_impl._search_duckduckgo("再试", 5, 1.0)
+    except RuntimeError as _exc:
+        _skipped = "暂不可用" in str(_exc)
+    check(
+        "熔断期间不再请求 DuckDuckGo",
+        _skipped and _calls["n"] == 0,
+        f"calls={_calls['n']}",
+    )
+finally:
+    search_impl._get = _orig_get
+    search_impl._DDG_GATE.clear()
+    search_impl._DDG_GATE.update(_orig_ddg_gate)
+
 # ---------------------------------------------------------------- 3. 时点锚点
 check("能抽出年月", search_impl.asof_anchor("截至 2026年12月9日 的数据") == (2026, 12), "")
 check("只有年份也能抽", search_impl.asof_anchor("截至2025年，某项排名") == (2025, 0), "")
