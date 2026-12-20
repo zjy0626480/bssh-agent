@@ -783,6 +783,19 @@ check(
 )
 
 # ---------------------------------------------------------------- 抓取长文/列表的结构化预处理
+_custom_el_html = (
+    "<html><head><title>示例长文</title></head><body>"
+    "<div class='authors'>张三 李四</div>"
+    "<d-article><p>" + "正文段落内容。" * 200 + "</p></d-article>"
+    "</body></html>"
+)
+_custom_title, _custom_body = fetch_impl._extract_html(_custom_el_html)
+check(
+    "自定义元素包裹正文时不被小容器截断",
+    "正文段落内容" in _custom_body and len(_custom_body) > 800,
+    f"{len(_custom_body)} {_custom_body[:60]}",
+)
+
 _noisy_md = (
     "页脚\n"
     + "![](get_app_xxx.png)\n" * 12

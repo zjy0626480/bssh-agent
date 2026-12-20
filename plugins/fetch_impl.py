@@ -284,9 +284,18 @@ def _extract_html(text: str) -> tuple[str, str]:
             parent.remove(node)
 
     body = _pick_container(tree)
+    bodies = tree.xpath("//body")
+    root = bodies[0] if bodies else tree
+    # 有些站点用自定义元素包正文（如 <d-article>），它不在 CONTAINER_TAGS 里：
+    # _pick_container 只能挑到作者列表/侧栏小 div，正文整块丢失，随后还会误触发
+    # Firecrawl 兜底（白花额度且返回大量噪声）。挑到的容器覆盖全文不足 35% 时退回 body。
+    if body is not None and bodies:
+        picked_len = len(body.text_content().strip())
+        root_len = len(root.text_content().strip())
+        if root_len and picked_len < root_len * 0.35:
+            body = root
     if body is None:
-        bodies = tree.xpath("//body")
-        body = bodies[0] if bodies else tree
+        body = root
     return title, _collapse(body.text_content())
 
 
