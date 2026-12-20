@@ -63,6 +63,56 @@ def setup(settings: dict) -> None:
     _SETTINGS.update(settings or {})
 
 
+def _format_multi(pages: list[dict], query: str = "") -> ToolResult:
+    """多页分别抓取的结果拼接：每页都给标题/字数/正文，失败的页也列清楚。"""
+    ok_pages = [
+        page
+        for page in pages
+        if page.get("ok") and int(page.get("chars") or 0) >= 150
+    ]
+    if not ok_pages:
+        detail = "；".join(
+            f"{page.get('url')}（{page.get('error') or '正文过少/抓取失败'}）" for page in pages
+        )
+        return ToolResult(
+            ok=False,
+            error=f"多页抓取全部失败：{detail}",
+            data={"pages": pages},
+        )
+    # 每页正文上限按成功页数均分总预算，页数多时不至于把某一页整段挤掉
+    per_limit = min(CONTENT_LIMIT, max(1600, 9000 // len(ok_pages)))
+    blocks: list[str] = []
+    for index, page in enumerate(ok_pages, 1):
+        body = (page.get("text") or "")[:per_limit]
+        blocks.append(
+            f"===== 第 {index} 份 / 共传入 {len(pages)} 个地址 · "
+            f"{page.get('title') or '(无标题)'} · {page.get('chars')} 字 · {page.get('quality')}\n"
+            f"{page.get('url')}\n\n{body}"
+        )
+    header = (
+        f"多页抓取结果（成功 {len(ok_pages)}/{len(pages)} 页，按传入顺序逐页列出；"
+        "这是分别抓取的多份独立页面，不是候选镜像，请把每页内容都纳入核对）"
+    )
+    content = f"{header}\n\n" + "\n\n".join(blocks)
+    missing = [
+        page
+        for page in pages
+        if not (page.get("ok") and int(page.get("chars") or 0) >= 150)
+    ]
+    if missing:
+        rows = "；".join(
+            f"{page.get('url')}（{page.get('error') or '正文过少/抓取失败'}）"
+            for page in missing
+        )
+        content += f"\n\n未成功抓取的页（共 {len(missing)} 个）：{rows}"
+    if len(ok_pages) >= 2 and _wants_list(query):
+        content += (
+            "\n\n多页核对钩子：以上多页请逐页按题干日期区间/栏目条件核对后再汇总计数或条目，"
+            "不要只凭其中一页作答，也不要把每页条数乘页数。"
+        )
+    return ToolResult(ok=True, content=content, data={"pages": pages})
+
+
 def _handle(args: dict, ctx) -> ToolResult:
     urls: list[str] = []
     if isinstance(args.get("urls"), list):
@@ -78,10 +128,19 @@ def _handle(args: dict, ctx) -> ToolResult:
     tries = int(args.get("tries") or _SETTINGS.get("tries") or 3)
     # 长文档（PDF 财报、公告）按关键词定位，避免关键那行被挤到窗口外
     focus = str(args.get("focus") or "").strip()[:80]
+    query = getattr(ctx, "query", "") or ""
     single = len(urls) == 1
+    # 明确要把多个地址都读一遍（翻页/多页列表核对）时用 all_pages；
+    # 否则多个 url 仍按「同一页的候选镜像」只回一份，避免改变既有候选试抓语义。
+    all_pages = bool(args.get("all_pages") or args.get("multi_page"))
 
     if single:
         page = fetch_impl.fetch(urls[0], max_chars=max_chars, timeout=timeout, focus=focus)
+    elif all_pages:
+        pages = fetch_impl.fetch_many(
+            urls, max_chars=max_chars, timeout=timeout, focus=focus, limit=len(urls)
+        )
+        return _format_multi(pages, query)
     else:
         page = fetch_impl.fetch_best(
             urls, max_chars=max_chars, timeout=timeout, tries=tries, focus=focus
@@ -115,7 +174,6 @@ def _handle(args: dict, ctx) -> ToolResult:
         body = f"{body}\n\n本页链到的原始文件（要具体数字/条款就直接 web_fetch 这些地址）：\n{rows}"
     # 题干只给网址、要问「这张图讲了什么」时，图在页面里而不在题干里。
     # 把正文配图地址回填给模型，模型再用 attach_image 读图就能走通完整链路。
-    query = getattr(ctx, "query", "") or ""
     images = page.get("page_images") or []
     if images:
         image_limit = 8 if _wants_image(query) else 4
@@ -170,7 +228,9 @@ def tools() -> list[ToolSpec]:
             name="web_fetch",
             description=(
                 "抓取网页正文并按文本密度提取可读内容，支持 HTML / JSON / PDF。"
-                "给多个 URL 时会并行试抓、自动回退；403 等反爬会自动换移动端 UA 与文本代理。"
+                "给多个 URL 时默认并行试抓、自动回退选一份可用结果；"
+                "若要把多个地址（翻页/多页列表）都分别读出，传 urls 并加 all_pages=true。"
+                "403 等反爬会自动换移动端 UA 与文本代理。"
                 "结果末尾会列出该页链到的公告/年报/PDF，需要原始数字时继续抓这些地址；"
                 "也会列出正文配图地址，题目问图里内容时用 attach_image 读图再答。"
             ),
@@ -181,7 +241,11 @@ def tools() -> list[ToolSpec]:
                     "urls": {
                         "type": "array",
                         "items": {"type": "string"},
-                        "description": "多个候选地址，按顺序尝试",
+                        "description": "多个网页地址：默认视为同一页的候选镜像只返回一份；加 all_pages=true 时视为多页分别抓取、每页都返回",
+                    },
+                    "all_pages": {
+                        "type": "boolean",
+                        "description": "（可选）true 时把 urls 里的每个地址都单独抓取并逐页返回（翻页/多页列表核对用），默认 false",
                     },
                     "focus": {
                         "type": "string",

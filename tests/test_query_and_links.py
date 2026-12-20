@@ -782,6 +782,201 @@ check(
     wf_out.content[-240:],
 )
 
+# ---------------------------------------------------------------- 抓取长文/列表的结构化预处理
+_noisy_md = (
+    "页脚\n"
+    + "![](get_app_xxx.png)\n" * 12
+    + "\n".join(f"- [栏目{i}](https://x/{i})" for i in range(6))
+    + "\n正文 活动时间：2024年5月1日\n**加粗字段**\n- [单条正文链接](https://x/a)\n"
+)
+_cleaned = fetch_impl._clean_markdown_noise(_noisy_md)
+check(
+    "清理渲染 markdown 图片噪声与导航链接段",
+    "![](" not in _cleaned
+    and "栏目0" not in _cleaned
+    and "正文 活动时间：2024年5月1日" in _cleaned
+    and "**" not in _cleaned
+    and "单条正文链接" in _cleaned,
+    _cleaned[:200],
+)
+
+_big_csv = (
+    "name,date,location\n"
+    + "\n".join(f"site{i},2024-01-01,loc{i}" for i in range(600))
+    + "\nArundel Castle,1067,West Sussex\n"
+    + "\n".join(f"other{i},2024-02-01,loc{i}" for i in range(600))
+)
+_tab = fetch_impl._table_focus(_big_csv, ["arundel"], 1200)
+check(
+    "CSV 表格按关键词整行定位并带表头",
+    _tab.startswith("name,date,location") and "Arundel Castle,1067" in _tab and "site1," not in _tab,
+    _tab[:120],
+)
+
+
+class _FakeCsvResponse:
+    status_code = 200
+    headers = {"Content-Type": "text/csv; charset=utf-8"}
+    encoding = "utf-8"
+
+    def __init__(self, body: str, url: str):
+        self.url = url
+        self._raw = body.encode("utf-8")
+
+    def raise_for_status(self):
+        return None
+
+    def iter_content(self, size):
+        yield self._raw
+
+    def close(self):
+        return None
+
+
+_orig_csv_get = fetch_impl.requests.get
+try:
+    fetch_impl.requests.get = lambda *a, **k: _FakeCsvResponse(
+        _big_csv, "https://example.org/frames.csv"
+    )
+    _focused = fetch_impl.fetch(
+        "https://example.org/frames.csv", max_chars=800, timeout=5, focus="Arundel Castle"
+    )
+finally:
+    fetch_impl.requests.get = _orig_csv_get
+check(
+    "正常抓取路径也应用 focus（超长 CSV 能定位到命中行）",
+    _focused.get("ok") and "Arundel Castle" in _focused.get("text", "") and _focused.get("truncated"),
+    str(_focused)[:240],
+)
+
+_dated_text = "\n".join(["导航栏目内容"] * 200) + "\n发布时间：2017-06-27\n活动时间：2017-06-30\n正文内容"
+_dated_block = fetch_impl._prepend_blocks(_dated_text)
+_head = _dated_block.split("\n")[:8]
+check(
+    "页面日期/时间字段块提到正文最前",
+    _dated_block.startswith("【页面日期/时间字段")
+    and any("发布时间：2017-06-27" in line for line in _head)
+    and any("活动时间：2017-06-30" in line for line in _head),
+    _dated_block[:200],
+)
+
+_profile_text = (
+    "![](get_app_xxx.png)\n" * 30
+    + "抖音号：mizijun0405\nIP属地：四川\n美食分享｜记录生活\n"
+    + "长正文" * 100
+)
+_profile_block = fetch_impl._prepend_blocks(_profile_text)
+check(
+    "个人主页公开资料字段块提到正文最前",
+    _profile_block.startswith("【个人主页公开资料字段")
+    and "抖音号：mizijun0405" in _profile_block[:200]
+    and "IP属地：四川" in _profile_block[:200],
+    _profile_block[:200],
+)
+
+_inline_profile = (
+    "关注 1400 粉丝 500 获赞 2.0万 抖音号：dyba7atbhe4sIP属地：浙江36岁 "
+    "最新作品发布时间： 2026-09-02 21:40 记录每天小生活，谢谢你那么美还关注我 私信 关注"
+)
+_inline_block = fetch_impl._social_profile_block(_inline_profile)
+check(
+    "同一行挤在一起的账号/IP属地/年龄也能拆出来",
+    "抖音号：dyba7atbhe4s" in _inline_block
+    and "IP属地：浙江" in _inline_block
+    and "年龄：36岁" in _inline_block,
+    _inline_block,
+)
+
+_yt_text = (
+    "### [视频A](https://www.youtube.com/watch?v=aaa)\n6.4K3w ago\n"
+    "### [视频B](https://www.youtube.com/watch?v=bbb)\n408K4mo ago\n"
+    "### [视频C](https://www.youtube.com/watch?v=ccc)\n67K1mo ago\n"
+    "### [视频D](https://www.youtube.com/watch?v=ddd)\n1.2M2y ago\n"
+)
+_yt_rank = fetch_impl._rank_youtube_markdown(_yt_text)
+_yt_lines = _yt_rank.split("\n")
+check(
+    "视频列表按播放量从高到低排序",
+    len(_yt_lines) >= 5
+    and _yt_lines[1].startswith("1. 视频D")
+    and "1,200,000" in _yt_lines[1]
+    and _yt_lines[2].startswith("2. 视频B")
+    and "408,000" in _yt_lines[2]
+    and _yt_lines[3].startswith("3. 视频C"),
+    _yt_rank[:240],
+)
+
+_orig_fetch_for_many = fetch_impl.fetch
+try:
+    fetch_impl.fetch = lambda url, **k: {
+        "ok": True,
+        "url": url,
+        "title": url,
+        "chars": 300,
+        "quality": "high",
+        "text": f"TEXT:{url}",
+    }
+    _many = fetch_impl.fetch_many(["https://a/1", "https://a/2", "https://a/3"], limit=2)
+finally:
+    fetch_impl.fetch = _orig_fetch_for_many
+check(
+    "fetch_many 分别抓取每个 URL（不择优）",
+    [p["url"] for p in _many] == ["https://a/1", "https://a/2"]
+    and _many[1]["text"] == "TEXT:https://a/2",
+    str(_many)[:200],
+)
+
+_wf_ctx3 = _Ctx()
+_wf_ctx3.query = "统计 2024 年期间发布的全部通知"
+_orig_fetch_best = fetch_impl.fetch_best
+_orig_fetch_many = fetch_impl.fetch_many
+_best_calls = {"n": 0}
+_many_calls = {"n": 0}
+
+
+def _fake_best(urls, **k):
+    _best_calls["n"] += 1
+    return {"ok": True, "url": urls[0], "title": "候选页", "chars": 500, "quality": "high", "text": "候选正文"}
+
+
+def _fake_many(urls, **k):
+    _many_calls["n"] += 1
+    return [
+        {
+            "ok": True,
+            "url": u,
+            "title": f"第{i}页",
+            "chars": 500,
+            "quality": "high",
+            "text": f"正文页{i}",
+        }
+        for i, u in enumerate(urls, 1)
+    ]
+
+
+try:
+    fetch_impl.fetch_best = _fake_best
+    fetch_impl.fetch_many = _fake_many
+    _multi_out = web_fetch_mod2._handle(
+        {"urls": ["https://x/list1", "https://x/list2"], "all_pages": True}, _wf_ctx3
+    )
+    _cand_out = web_fetch_mod2._handle(
+        {"urls": ["https://x/a", "https://x/b"]}, _wf_ctx3
+    )
+finally:
+    fetch_impl.fetch_best = _orig_fetch_best
+    fetch_impl.fetch_many = _orig_fetch_many
+check(
+    "web_fetch all_pages 逐页返回且默认多 url 仍走候选择优",
+    _multi_out.ok
+    and "正文页1" in _multi_out.content
+    and "正文页2" in _multi_out.content
+    and _many_calls["n"] == 1
+    and _best_calls["n"] == 1
+    and "候选正文" in _cand_out.content,
+    f"many={_many_calls['n']} best={_best_calls['n']} multi={(_multi_out.content or '')[:160]}",
+)
+
 # ---------------------------------------------------------------- 汇总
 passed = sum(1 for _name, ok, _detail in results if ok)
 for name, ok, detail in results:

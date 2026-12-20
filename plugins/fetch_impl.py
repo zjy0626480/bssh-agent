@@ -3,6 +3,7 @@
 特性：
 - 流式下载，最多读取 2 MB，避免大文件占内存
 - 并行试抓多个候选 URL，第一个正文够用的直接返回（比串行快数倍）
+- 也支持多页分别抓取（fetch_many），每页各返回一份结果
 - 自动识别 HTML / JSON / 纯文本，二进制类型直接拒绝
 - HTML 用「文本密度」挑正文容器，而不是简单取 body
 - 过滤导航/版权/推荐位等噪声行，并去掉重复段落
@@ -115,8 +116,60 @@ def _collapse(text: str) -> str:
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
 
+_MD_IMAGE_RE = re.compile(r"!\[([^\]\n]{0,40})\]\([^\n]*?\)")
+# 纯链接行（短锚文本、可由多个链接用 - | 拼接）：r.jina.ai / 渲染代理返回的导航菜单长这样。
+_MD_LINK_ONLY_RE = re.compile(
+    r"^(?:[-*+]\s*)?\[[^\]\n]{1,24}\]\([^()\n]+\)"
+    r"(?:\s*(?:[-|·•/]\s*|\s+)\[[^\]\n]{1,24}\]\([^()\n]+\))*\s*$"
+)
+
+
+def _md_image_alt(match: re.Match) -> str:
+    alt = (match.group(1) or "").strip()
+    if 1 <= len(alt) <= 30 and "Base64-Image" not in alt and alt.lower() != "image":
+        return alt
+    return ""
+
+
+def _clean_markdown_noise(text: str) -> str:
+    """去掉渲染/代理返回 markdown 里的图片噪声与整段导航链接行。
+
+    很多站点经文本提取代理后正文前面是几十行 `- [栏目](url)` 导航和成片的
+    `![](图片)` 空行，一页几千字里真正事实被挤出窗口；这里是纯格式清理，
+    不删正文句子。只有连续 >=4 行纯短链接才当导航整段去掉，普通正文里的链接保留。
+    """
+    if not text:
+        return ""
+    lines: list[str] = []
+    for raw in text.split("\n"):
+        line = _MD_IMAGE_RE.sub(_md_image_alt, raw) if "![" in raw else raw
+        line = line.replace("**", "") if "**" in line else line
+        lines.append(line)
+
+    out: list[str] = []
+    run: list[str] = []
+
+    def flush() -> None:
+        if run:
+            if len(run) < 4:
+                out.extend(run)
+            run.clear()
+
+    for line in lines:
+        stripped = line.strip()
+        if stripped and _MD_LINK_ONLY_RE.match(stripped):
+            run.append(line)
+            continue
+        flush()
+        out.append(line)
+    flush()
+    joined = "\n".join(out)
+    return re.sub(r"\n{3,}", "\n\n", joined).strip()
+
+
 def _clean_lines(text: str) -> str:
     """去掉噪声行和重复段落（转载站经常整段重复）。"""
+    text = _clean_markdown_noise(text)
     kept: list[str] = []
     seen: set[str] = set()
     for raw in text.split("\n"):
@@ -662,6 +715,242 @@ def expand_focus_terms(focus: str) -> list[str]:
     return keys
 
 
+# 表格型长文本（CSV/TSV）：命中行整行保留并带表头，避免字符窗口把一行字段切碎。
+def _table_focus(text: str, keys: list[str], max_chars: int) -> str:
+    lines = (text or "").split("\n")
+    if len(lines) < 20:
+        return ""
+    header_line = lines[0].lstrip("\ufeff")
+    if header_line.count(",") < 2 and header_line.count("\t") < 2:
+        return ""
+    wanted = [key for key in keys if len(key) >= 2]
+    if not wanted:
+        return ""
+    header = [ln.strip() for ln in lines[:3] if ln.strip()][:1]
+    hits: list[str] = []
+    for line in lines[1:]:
+        low = _to_simplified(line).lower()
+        if any(key in low for key in wanted):
+            hits.append(line.strip())
+            if len(hits) >= 16:
+                break
+    if not hits:
+        return ""
+    joined = "\n".join(header + hits)
+    if len(joined) > max_chars:
+        joined = joined[:max_chars]
+    return joined
+
+
+_DATE_LABEL_RE = re.compile(
+    r"(发布(?:时间|日期)|更新(?:时间|日期)|报告时间|活动时间|讲座时间|举行时间|"
+    r"会议时间|培训时间|时间|日期)\s*[：:]\s*([^\n]{0,90})"
+)
+_DATE_VALUE_RE = re.compile(r"(?:19|20)\d{2}\s*[-年/. ]\s*\d{1,2}\s*[-月/. ]\s*\d{1,2}\s*日?")
+
+
+def _key_date_lines(text: str) -> str:
+    """把页面里「标签：日期」的行提到正文最前面，区分发布日/活动日等角色。"""
+    lines: list[str] = []
+    seen: set[str] = set()
+    for line in (text or "").split("\n"):
+        flat = line.strip().lstrip("#>*- ").strip()
+        if len(flat) > 160:
+            continue
+        match = _DATE_LABEL_RE.search(flat)
+        if not match or not _DATE_VALUE_RE.search(flat):
+            continue
+        snippet = " ".join(flat.split())[:110]
+        if snippet in seen or snippet in lines:
+            continue
+        seen.add(snippet)
+        lines.append(snippet)
+        if len(lines) >= 6:
+            break
+    if not lines:
+        return ""
+    return "【页面日期/时间字段（区分发布日与活动/报告日，以正文实际时间字段为准）】\n" + "\n".join(lines)
+
+
+_MD_YT_TITLE_RE = re.compile(r"^#{1,4}\s+\[([^\]\n]+)\]\((https?://(?:www\.|m\.)?youtube\.com/watch\?[^)\s]+)\)")
+_MD_YT_VIEW_RE = re.compile(
+    r"^([\d.,]+\s*[KkMmBb万萬亿億]?)\s*(?:\d+(?:\s*(?:mo|[hdwmy]))?\s*ago|\d+\s*(?:天|年|個月|个月|週|周|小時|小时)(?:前)?)",
+    re.I,
+)
+_UNIT_MULT = {
+    "k": 1_000, "千": 1_000, "m": 1_000_000, "百万": 1_000_000, "百萬": 1_000_000,
+    "b": 1_000_000_000, "万": 10_000, "萬": 10_000, "亿": 100_000_000, "億": 100_000_000,
+}
+
+
+def _parse_view_count(raw: str) -> int | None:
+    token = (raw or "").strip().replace(",", "").replace(" ", "")
+    match = re.match(r"([\d.]+)\s*(.*)$", token)
+    if not match:
+        return None
+    try:
+        number = float(match.group(1))
+    except ValueError:
+        return None
+    unit = match.group(2).lower()
+    if unit in ("", "次"):
+        return int(number)
+    if unit in _UNIT_MULT:
+        return int(number * _UNIT_MULT[unit])
+    if unit in ("k", "m", "b"):
+        return int(number * _UNIT_MULT[unit])
+    return None
+
+
+def _rank_youtube_markdown(text: str) -> str:
+    """从视频频道/列表页文本中抽取视频与播放量，按播放量从高到低排好给模型。"""
+    lines = (text or "").split("\n")
+    best: dict[str, tuple[int, str, str]] = {}
+    for index, line in enumerate(lines):
+        title_match = _MD_YT_TITLE_RE.match(line.strip())
+        if not title_match:
+            continue
+        views = None
+        for probe in lines[index + 1 : index + 4]:
+            probe = probe.strip()
+            if not probe:
+                continue
+            view_match = _MD_YT_VIEW_RE.match(probe)
+            if view_match:
+                views = _parse_view_count(view_match.group(1))
+                break
+        if views is None:
+            continue
+        title = title_match.group(1).strip()
+        url = title_match.group(2).strip()
+        # 同一视频可能在页面的多个栏目/多次抓取里重复出现：按视频 id 去重取最大播放量
+        vid = re.search(r"[?&]v=([\w-]+)", url)
+        key = vid.group(1) if vid else url
+        previous = best.get(key)
+        if previous is None or views > previous[0]:
+            best[key] = (views, title, url)
+    items = list(best.values())
+    if len(items) < 3:
+        return ""
+    items.sort(key=lambda item: -item[0])
+    rows = [
+        f"{position}. {title} — {views:,} 次播放 — {url}"
+        for position, (views, title, url) in enumerate(items[:12], 1)
+    ]
+    return (
+        "【视频列表（按播放量从高到低排序，仅含本页抓到的条目）】\n" + "\n".join(rows)
+    )
+
+
+_SOCIAL_FIELD_RE = re.compile(
+    r"^(?:#\s*)?(?P<label>抖音号|IP属地|所在地|年龄|性别|简介|个人简介|小红书号|快手号|"
+    r"微博昵称|微信号|公众号|认证信息|生日|星座)\s*[：:]?\s*(?P<value>.*)$"
+)
+# 主页字段很多时候跟统计数字挤在同一行、且相邻字段无空格（如「抖音号：abcIP属地：四川36岁」），
+# 所以除了行首匹配，还要在整段文本里按字段标签找。
+_SOCIAL_ID_RE = re.compile(
+    r"(抖音号|小红书号|快手号|微博昵称|微信号|抖音ID)\s*[：:]\s*"
+    r"([A-Za-z0-9_.\-]{2,40}?)"
+    r"(?=\s*(?:IP属地|抖音号|小红书号|快手号|微博昵称|微信号|所在地|年龄|关注|粉丝|获赞|\d{1,3}\s*岁|$|\s))"
+)
+_SOCIAL_IP_RE = re.compile(
+    r"IP属地\s*[：:]?\s*"
+    r"(北京|天津|上海|重庆|河北|山西|辽宁|吉林|黑龙江|江苏|浙江|安徽|福建|江西|山东|"
+    r"河南|湖北|湖南|广东|海南|四川|贵州|云南|陕西|甘肃|青海|台湾|内蒙古|广西|西藏|"
+    r"宁夏|新疆|香港|澳门|中国香港|中国台湾|中国澳门|未知)"
+)
+_SOCIAL_AGE_RE = re.compile(r"(?<![0-9])(\d{1,3})\s*岁")
+
+
+def _social_profile_block(text: str) -> str:
+    """从个人主页正文里摘出公开资料字段（昵称/抖音号/IP属地/年龄/简介等）放最前面。"""
+    joined = text or ""
+    markers = sum(
+        1
+        for marker in ("抖音号", "IP属地", "小红书号", "快手号", "个人简介", "微博昵称")
+        if marker in joined
+    )
+    if markers < 2:
+        return ""
+    picked: list[str] = []
+    seen: set[str] = set()
+
+    def add(label: str, value: str) -> None:
+        value = " ".join(str(value or "").split())[:80]
+        if not value:
+            return
+        row = f"{label}：{value}"
+        if row not in seen:
+            seen.add(row)
+            picked.append(row)
+
+    for match in _SOCIAL_ID_RE.finditer(joined):
+        add(match.group(1), match.group(2))
+    for match in _SOCIAL_IP_RE.finditer(joined):
+        add("IP属地", match.group(1))
+
+    after_profile = False
+    for line in joined.split("\n"):
+        stripped = line.strip()
+        if not stripped:
+            after_profile = False
+            continue
+        is_profile_line = any(
+            marker in stripped for marker in ("抖音号", "IP属地", "小红书号", "快手号")
+        )
+        # 年龄只在含主页字段/关注-粉丝统计的同一行里找，避免把评论区路人的岁数当主页资料
+        if is_profile_line or ("关注" in stripped and "粉丝" in stripped):
+            age = _SOCIAL_AGE_RE.search(stripped)
+            if age:
+                add("年龄", f"{age.group(1)}岁")
+        match = _SOCIAL_FIELD_RE.match(stripped) if len(stripped) <= 160 else None
+        if match and match.group("value").strip():
+            label = match.group("label")
+            value = match.group("value").strip()
+            if label == "IP属地":
+                known = _SOCIAL_IP_RE.search(value)
+                value = known.group(1) if known else value
+            elif label in ("抖音号", "小红书号", "快手号", "微博昵称"):
+                ident = _SOCIAL_ID_RE.search(stripped)
+                if ident:
+                    value = ident.group(2)
+            add(label, value[:60])
+            after_profile = True
+            continue
+        # 简介只取紧跟在资料行后面的那一行自然文本，避免把标题/统计/结果列表当简介
+        if (
+            after_profile
+            and 3 <= len(stripped) <= 60
+            and "http" not in stripped
+            and not re.match(r"^\d+\.\s", stripped)
+            and not stripped.startswith(("#", "!", "["))
+        ):
+            add("简介", stripped)
+        after_profile = is_profile_line and after_profile
+    if len(picked) < 2:
+        return ""
+    return "【个人主页公开资料字段】\n" + "\n".join(picked[:8])
+
+
+def _prepend_blocks(text: str) -> str:
+    """在 focus 截取后的正文前补上结构化字段块（日期字段 / 主页资料 / 视频排序）。"""
+    date_block = _key_date_lines(text)
+    if date_block:
+        first_field = date_block.split("\n", 1)[1].split("\n", 1)[0] if "\n" in date_block else ""
+        position = text.find(first_field[:40]) if first_field else -1
+        if position < 0 or position > 600:
+            text = date_block + "\n" + text
+    social_block = _social_profile_block(text)
+    if social_block:
+        first_row = social_block.split("\n", 1)[1].split("\n", 1)[0]
+        if first_row not in text[:400]:
+            text = social_block + "\n" + text
+    youtube_block = _rank_youtube_markdown(text)
+    if youtube_block:
+        text = youtube_block + "\n" + text
+    return text
+
+
 def _focus_window(text: str, focus: str, max_chars: int) -> str:
     """长文（PDF / 公告）里只留命中关键词的段落。
 
@@ -673,6 +962,9 @@ def _focus_window(text: str, focus: str, max_chars: int) -> str:
     keys = expand_focus_terms(focus)
     if not keys or not text:
         return text[:max_chars]
+    tabular = _table_focus(text, keys, max_chars)
+    if tabular:
+        return tabular
     haystack = _to_simplified(text)
     # 先找完整术语/短语，找不到再逐级缩短：英文公告里 expenses 这种短词会反复出现，
     # 优先用「listing expenses」「interim results」整条短语定位，才不会被无关段落带偏。
@@ -1125,19 +1417,28 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
             # 站点级反爬（政务站、百科、强反爬站点常见）：交给文本代理读一次
             proxied = _proxy_text(url, timeout)
             if proxied is not None:
-                focused = _focus_window(proxied["text"], focus, max(max_chars, 6000))
-                proxied["chars"] = len(proxied["text"])
-                proxied["text"] = focused[:max_chars]
+                raw_text = proxied["text"]
+                if focus:
+                    raw_text = _focus_window(raw_text, focus, max(max_chars, 6000))
+                raw_text = _prepend_blocks(raw_text)
+                proxied["chars"] = len(raw_text)
+                proxied["paragraphs"] = raw_text.count("\n") + 1
+                proxied["quality"] = _quality(len(raw_text), proxied["paragraphs"])
+                proxied["text"] = raw_text[:max_chars]
                 proxied["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
                 return proxied
             # 反爬 403/429/429 限流/超时：再用 Firecrawl 渲染抓一次（1 credit，带熔断）
             scraped = _firecrawl_scrape(url, timeout=min(8.0, max(4.0, timeout * 0.6)))
             if scraped is not None:
                 _HOST_FAILS.pop(host, None)
-                scraped["text"] = _focus_window(
-                    scraped["text"], focus, max(max_chars, 6000)
-                )[:max_chars]
-                scraped["chars"] = len(scraped["text"])
+                scraped_text = scraped["text"]
+                if focus:
+                    scraped_text = _focus_window(scraped_text, focus, max(max_chars, 6000))
+                scraped_text = _prepend_blocks(scraped_text)
+                scraped["chars"] = len(scraped_text)
+                scraped["paragraphs"] = scraped_text.count("\n") + 1
+                scraped["quality"] = _quality(len(scraped_text), scraped["paragraphs"])
+                scraped["text"] = scraped_text[:max_chars]
                 scraped["paragraphs"] = scraped["text"].count("\n") + 1
                 scraped["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
                 return scraped
@@ -1273,9 +1574,20 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
                 title = scraped.get("title") or title
                 via = "firecrawl"
 
+    # 长文/大 CSV 的 focus 定位：之前只在代理/渲染兜底分支生效，正常抓到的
+    # 116 万字 CSV 用 focus 仍只返回开头。这里统一在截断前按关键词收窄。
+    focused_flag = False
+    if focus and len(list_entries) < 3 and len(text) > max_chars:
+        focused_text = _focus_window(text, focus, max(max_chars, 6000))
+        if focused_text != text:
+            text = focused_text
+            focused_flag = True
+
+    text = _prepend_blocks(text)
+
     total_chars = len(text)
     paragraphs = text.count("\n") + 1 if text else 0
-    truncated = total_chars > max_chars or download_truncated
+    truncated = total_chars > max_chars or download_truncated or focused_flag
     visible = text[:max_chars]
 
     result = {
@@ -1299,6 +1611,55 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
     if via:
         result["via"] = via
     return result
+
+
+def fetch_many(
+    urls: list[str],
+    max_chars: int = 3000,
+    timeout: float = 18.0,
+    focus: str = "",
+    limit: int = 4,
+) -> list[dict]:
+    """并行分别抓取多个 URL，每个 URL 各返回一份结果（不做候选择优）。
+
+    与 fetch_best 的区别：fetch_best 是「同一页面的多个候选镜像，只要第一份可用」；
+    fetch_many 是「确实要这几页的全部内容」（如一次核对多页列表），每页都要返回。
+    """
+    targets = [u.strip() for u in (urls or []) if isinstance(u, str) and u.strip()][: max(1, limit)]
+    if not targets:
+        return []
+
+    def _one(url: str) -> dict:
+        try:
+            return fetch(url, max_chars=max_chars, timeout=timeout, focus=focus)
+        except Exception as exc:
+            return {"ok": False, "url": url, "error": f"{type(exc).__name__}: {exc}"}
+
+    results: list[dict | None] = [None] * len(targets)
+    pool = ThreadPoolExecutor(max_workers=min(len(targets), 4))
+    try:
+        futures = {pool.submit(_one, url): index for index, url in enumerate(targets)}
+        done, pending = wait(futures, timeout=timeout + 4)
+        for future in done:
+            index = futures[future]
+            try:
+                results[index] = future.result()
+            except Exception as exc:
+                results[index] = {
+                    "ok": False,
+                    "url": targets[index],
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+        for future in pending:
+            index = futures[future]
+            results[index] = {
+                "ok": False,
+                "url": targets[index],
+                "error": "等待超时，已跳过",
+            }
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)
+    return [item if item is not None else {"ok": False, "url": targets[i], "error": "抓取失败"} for i, item in enumerate(results)]
 
 
 def fetch_best(
