@@ -62,7 +62,13 @@ _t3c = index._tighten_answer(
     "该频道播放量最高的视频涉及什么领域？",
     "颱風與水災等氣象災害（環境議題）領域。",
 )
-check("领域题「例子+等+类别」取类别词", _t3c == "氣象災害", _t3c)
+check("领域题「例子+等+类别」取类别词并转简体", _t3c == "气象灾害", _t3c)
+
+_t3d = index._tighten_answer(
+    "YouTube 频道播放量最高的视频涉及什么领域？",
+    "軍事",
+)
+check("繁体领域词转简体", _t3d == "军事", _t3d)
 
 _t4 = index._tighten_answer(
     "长安大学两篇论文的第一作者分别是谁？",
@@ -615,6 +621,142 @@ check(
     and isinstance(_nv_last.get("content"), str)
     and int(((_res_nv.get("trace") or {}).get("counters") or {}).get("image_fallback") or 0) == 1,
     f"{_res_nv.get('answer')} | {str(_nv_last)[:80]}",
+)
+
+# ---------------------------------------------------------------- 7b. 关键入口链接与自动跟读
+_dove_html = '<html><body><a href="/updates?tower=10180">See full public log</a></body></html>'
+_dove_links = fetch_impl._key_links(_dove_html, "https://dove.cccbr.org.uk/tower/10180")
+check(
+    "页面更新日志入口被识别为关键链接",
+    _dove_links
+    and _dove_links[0].get("url") == "https://dove.cccbr.org.uk/updates?tower=10180"
+    and "更新" in str(_dove_links[0].get("kind")),
+    str(_dove_links),
+)
+
+_video_md = (
+    "正文 [第6集 | @马王堆堆花🌸](https://www.douyin.com/user/MS4wLjABAAAAeOhE_rxkKCyOPwRqhswxk7GDs7SS21n1CZ0mhzqVi-c)"
+)
+_video_links = fetch_impl._markdown_key_links(
+    _video_md, "https://www.douyin.com/video/6965000757905050911"
+)
+check(
+    "视频页 markdown 里的作者主页链接被识别",
+    _video_links
+    and _video_links[0].get("url", "").endswith("/MS4wLjABAAAAeOhE_rxkKCyOPwRqhswxk7GDs7SS21n1CZ0mhzqVi-c")
+    and "主页" in str(_video_links[0].get("kind")),
+    str(_video_links),
+)
+
+_fb_header = (
+    "[web_fetch {\"url\": \"https://dove.example/tower/10180\"}]\n"
+    "Tower details: Arundel, Chapel of Our Lady · 2659 字 · high\n"
+    "https://dove.example/tower/10180\n\n"
+    "Update log 25/09/2023 | Overhaul added [Andrew Nicholson]"
+)
+_fb = agent_mod._fallback_from_evidence("Dove's Guide Arundel 更新日期 来源", [_fb_header])
+check(
+    "兜底答案不取页面标题/字数元信息行",
+    "2659" not in _fb and "字 · high" not in _fb,
+    _fb,
+)
+
+class _FakeRegistryFollow:
+    def schemas(self):
+        return [{"type": "function", "function": {"name": "web_fetch"}}]
+
+    def names(self):
+        return ["web_fetch"]
+
+    def run_hook(self, name, payload):
+        return payload
+
+    def call(self, name, args, context):
+        url = str((args or {}).get("url") or "")
+        if url.endswith("/video/6965000757905050911"):
+            return ToolResult(
+                ok=True,
+                content="视频正文：@马王堆堆花🌸 哈哈",
+                data={
+                    "page": {
+                        "url": url,
+                        "key_links": [
+                            {
+                                "url": "https://www.douyin.com/user/u-123456",
+                                "text": "@马王堆堆花🌸",
+                                "kind": "账号/个人主页",
+                                "score": 5,
+                            }
+                        ],
+                    }
+                },
+                elapsed_ms=5,
+            )
+        if url.endswith("/user/u-123456"):
+            return ToolResult(
+                ok=True,
+                content="主页公开字段：抖音号：836201699IP属地：上海",
+                data={"page": {"url": url}},
+                elapsed_ms=5,
+            )
+        return ToolResult(ok=False, error="unknown url", elapsed_ms=5)
+
+
+_follow_messages: list[list[dict]] = []
+
+
+def _fake_chat_follow(config, messages, tools=None, model=None, **kwargs):
+    _follow_messages.append(messages)
+    if tools and len(_follow_messages) == 1:
+        return agent_mod.llm.Reply(
+            ok=True,
+            text="先打开视频页",
+            model="fake",
+            tool_calls=[
+                {
+                    "id": "f1",
+                    "type": "function",
+                    "function": {
+                        "name": "web_fetch",
+                        "arguments": json.dumps({"url": "https://www.douyin.com/video/6965000757905050911"}),
+                    },
+                }
+            ],
+        )
+    if tools:
+        return agent_mod.llm.Reply(ok=True, text="未公开；上海", model="fake")
+    return agent_mod.llm.Reply(ok=True, text="未公开；上海", model="fake")
+
+
+agent_mod.llm.chat = _fake_chat_follow
+try:
+    _inst_follow = agent_mod.Agent(
+        {"agent": {"max_rounds": 2, "max_tool_calls": 4}, "llm": {"max_tokens": 1200}},
+        _FakeRegistryFollow(),
+    )
+    _res_follow = _inst_follow.ask("抖音博主个人主页公开标注的年龄和所在地是什么？", deadline_s=120)
+finally:
+    agent_mod.llm.chat = _orig_chat
+
+_follow_second = _follow_messages[1] if len(_follow_messages) > 1 else []
+_follow_note = next(
+    (
+        m.get("content")
+        for m in _follow_second
+        if m.get("role") == "user" and isinstance(m.get("content"), str) and "自动跟读" in m.get("content", "")
+    ),
+    "",
+)
+check(
+    "题干问主页字段时自动跟读作者主页链接",
+    "IP属地：上海" in _follow_note
+    and int(((_res_follow.get("trace") or {}).get("counters") or {}).get("auto_follow") or 0) == 1,
+    f"{_follow_note[:80]} | {((_res_follow.get('trace') or {}).get('counters') or {})}",
+)
+check(
+    "自动跟读结果进入最终汇总并作答",
+    "上海" in str(_res_follow.get("answer")),
+    str(_res_follow.get("answer")),
 )
 
 # ---------------------------------------------------------------- 8. 配置一致：max_images=3 / 预算 150

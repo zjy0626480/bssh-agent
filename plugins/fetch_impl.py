@@ -473,6 +473,138 @@ def _list_links(text: str, base_url: str, limit: int = 8) -> list[dict]:
     return rows[:limit]
 
 
+# ---------------------------------------------------------------- 关键入口链接
+# 页面里的「更新日志 / 历史记录 / 账号主页 / 完整列表」入口常常是多跳题的第二跳：
+# 正文只显示最近几条，完整记录在独立页面；或视频页只展示视频、账号资料在作者主页。
+# 这里按链接文本/路径结构提取这些入口，交给 web_fetch 展示并供 agent 自动跟读，
+# 不依赖任何站点名或题目实体。
+_KEY_LINK_RULES = (
+    (
+        re.compile(
+            r"updates?|changelog|change\s*log|revisions?|history|public\s+log|(?<![a-z])logs?(?![a-z])|"
+            r"更新|变更|修订|修改记录|历史记录|更新日志|更新记录|变更记录|历史版本",
+            re.I,
+        ),
+        3,
+        "更新/历史/日志",
+    ),
+    (
+        re.compile(r"账号主页|个人主页|作者主页|博主主页|主页入口|主页", re.I),
+        3,
+        "账号/个人主页",
+    ),
+    (
+        re.compile(
+            r"查看全部|查看完整|查看详情|完整列表|全部记录|完整记录|全部内容|"
+            r"see\s+all|view\s+all|see\s+full|full\s+list|load\s+more|more\s+details",
+            re.I,
+        ),
+        2,
+        "完整列表/详情",
+    ),
+)
+_PROFILE_PATH_RE = re.compile(
+    r"/(?:user|users|u|profile|people|member|channel|account|space)/[A-Za-z0-9_.@%~-]{4,}",
+    re.I,
+)
+
+
+def _classify_key_link(label: str, url: str, base_url: str) -> tuple[int, str] | None:
+    parsed = urlparse(url)
+    path = parsed.path or ""
+    query = parsed.query or ""
+    text = f"{label} {path} ?{query}"
+    best_score, best_kind = 0, ""
+    for pattern, score, kind in _KEY_LINK_RULES:
+        if pattern.search(text) and score > best_score:
+            best_score, best_kind = score, kind
+    # 社交/视频/问答页的「@昵称」或 /user/<id>、/people/<id> 链接视为账号主页入口
+    if _PROFILE_PATH_RE.search(path):
+        has_at = label.strip().startswith("@") or "@" in label
+        if has_at or "主页" in label or "profile" in path.lower() or "people" in path.lower():
+            if best_score < 4 and has_at:
+                best_score, best_kind = 4, "账号/个人主页"
+            elif best_score < 3:
+                best_score, best_kind = 3, "账号/个人主页"
+    if not best_kind:
+        return None
+    base_host = (urlparse(base_url).netloc or "").lower()
+    host = (parsed.netloc or "").lower()
+    if base_host and (host == base_host or host.endswith("." + base_host)):
+        best_score += 1
+    return best_score, best_kind
+
+
+def _key_links(text: str, base_url: str, limit: int = 6) -> list[dict]:
+    """从 HTML 里提取更新日志/历史记录/账号主页/完整列表等入口链接。"""
+    if not text or "<a" not in text.lower():
+        return []
+    try:
+        tree = LH.fromstring(text)
+    except Exception:
+        return []
+    rows: list[dict] = []
+    seen: set[str] = set()
+    base = (base_url or "").split("#")[0]
+    for node in tree.xpath("//a[@href]"):
+        href = (node.get("href") or "").strip()
+        if not href or href.startswith(("#", "javascript:", "mailto:", "tel:")):
+            continue
+        url = urljoin(base_url, href).split("#")[0]
+        if not url.lower().startswith("http") or url == base or url in seen:
+            continue
+        label = _collapse(node.text_content() or "").strip()
+        if len(label) > 80:
+            continue
+        judged = _classify_key_link(label, url, base_url)
+        if not judged:
+            continue
+        score, kind = judged
+        seen.add(url)
+        rows.append(
+            {
+                "url": url,
+                "text": (label or url.rsplit("/", 1)[-1])[:80],
+                "kind": kind,
+                "score": score,
+            }
+        )
+    rows.sort(key=lambda item: -int(item.get("score") or 0))
+    return rows[:limit]
+
+
+_MD_LINK_RE = re.compile(r"\[([^\]\n]{1,80})\]\(\s*(https?://[^)\s]+)(?:\s+[^)]*)?\)")
+
+
+def _markdown_key_links(markdown: str, base_url: str, limit: int = 6) -> list[dict]:
+    """从渲染/代理返回的 markdown 正文里提取同样的关键入口链接。"""
+    if not markdown:
+        return []
+    rows: list[dict] = []
+    seen: set[str] = set()
+    base = (base_url or "").split("#")[0]
+    for label, url in _MD_LINK_RE.findall(markdown):
+        url = (url or "").split("#")[0].rstrip(").,，。；;")
+        if not url.lower().startswith("http") or url == base or url in seen:
+            continue
+        label = _collapse(label or "").strip()
+        judged = _classify_key_link(label, url, base_url)
+        if not judged:
+            continue
+        score, kind = judged
+        seen.add(url)
+        rows.append(
+            {
+                "url": url,
+                "text": (label or url.rsplit("/", 1)[-1])[:80],
+                "kind": kind,
+                "score": score,
+            }
+        )
+    rows.sort(key=lambda item: -int(item.get("score") or 0))
+    return rows[:limit]
+
+
 # ---------------------------------------------------------------- 列表/归档页条目
 # 列表页（通知公告、归档、榜单）的条目全是链接，文本密度很低，
 # _pick_container 会把它整块跳过、只留下导航栏——模型看不到任何日期和标题。
@@ -1319,6 +1451,7 @@ def _firecrawl_scrape(url: str, timeout: float = 8.0) -> dict | None:
         "truncated": False,
         "text": text,
         "page_images": page_images,
+        "key_links": _markdown_key_links(markdown, url),
         "via": "firecrawl",
     }
     _FC_SCRAPE_CACHE[url] = (time.time(), page)
@@ -1424,6 +1557,7 @@ def _tavily_extract(url: str, timeout: float = 8.0) -> dict | None:
         "truncated": False,
         "text": text,
         "page_images": page_images,
+        "key_links": _markdown_key_links(markdown, url),
         "via": "tavily-extract",
     }
     _TV_EXTRACT_CACHE[url] = (time.time(), page)
@@ -2063,6 +2197,9 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
             if proxied is not None:
                 raw_text = proxied["text"]
                 proxied["page_images"] = proxied.get("page_images") or _markdown_images(raw_text)
+                proxied["key_links"] = proxied.get("key_links") or _markdown_key_links(
+                    raw_text, proxied.get("url") or url
+                )
                 if focus:
                     raw_text = _focus_window(raw_text, focus, max(max_chars, 6000))
                 raw_text = _prepend_blocks(raw_text)
@@ -2161,6 +2298,7 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
     title = ""
     doc_links: list[dict] = []
     page_images: list[dict] = []
+    key_links: list[dict] = []
     list_links: list[dict] = []
     list_entries: list[dict] = []
     via = ""
@@ -2174,6 +2312,7 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
             title, text = _extract_html(markup)
             doc_links = _doc_links(markup, response.url, focus)
             page_images = _page_images(markup, response.url, focus)
+            key_links = _key_links(markup, response.url)
             list_links = _list_links(markup, response.url)
             list_entries = _list_entries(markup, response.url)
         else:
@@ -2219,6 +2358,8 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
                 via = scraped.get("via") or "firecrawl"
                 if not page_images:
                     page_images = list(scraped.get("page_images") or [])
+                if not key_links:
+                    key_links = list(scraped.get("key_links") or [])
 
     # 长文/大 CSV 的 focus 定位：之前只在代理/渲染兜底分支生效，正常抓到的
     # 116 万字 CSV 用 focus 仍只返回开头。这里统一在截断前按关键词收窄。
@@ -2249,6 +2390,7 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
         "text": visible,
         "doc_links": doc_links,
         "page_images": page_images,
+        "key_links": key_links,
         "list_links": list_links,
         "list_entries": list_entries,
         "list_meta": _pager_meta(response.url, list_links),

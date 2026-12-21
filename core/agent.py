@@ -47,6 +47,48 @@ _EVENT_DATE_RE = re.compile(
     re.I,
 )
 
+# 自动跟读页面关键入口：题干问主页字段/年龄/所在地 → 跟账号主页；
+# 问更新/历史/日期/来源 → 跟更新日志/历史记录。
+_HOME_QUERY_RE = re.compile(r"主页|个人主页|账号主页|主页公开|主页显示|年龄|所在地|籍贯|简介|签名|IP属地")
+_UPDATE_QUERY_RE = re.compile(r"更新|修改|修订|变更|历史|日志|记录|来源|日期|版本|何时|什么时候")
+_AUTO_FOLLOW_PER_QUERY = 2
+
+
+def _auto_follow_link(query: str, pages: list[dict], attempted: set[str]) -> str:
+    """从页面 key_links 里挑一个与题干字段匹配、且尚未抓过的入口地址。
+
+    只看通用链接类型与题干关键词：不认任何具体站点或题目实体。
+    """
+    wants_home = bool(_HOME_QUERY_RE.search(query or ""))
+    wants_update = bool(_UPDATE_QUERY_RE.search(query or ""))
+    if not wants_home and not wants_update:
+        return ""
+    best, best_score = "", 0
+    for page in pages:
+        if not isinstance(page, dict):
+            continue
+        page_url = str(page.get("url") or "").split("#")[0]
+        for item in page.get("key_links") or []:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url") or "").split("#")[0]
+            kind = str(item.get("kind") or "")
+            if not url or url in attempted or (page_url and url == page_url):
+                continue
+            score = 0
+            if "主页" in kind and wants_home:
+                score = 5
+            elif ("更新" in kind or "历史" in kind or "日志" in kind) and wants_update:
+                score = 4
+            if score <= best_score:
+                continue
+            try:
+                score += int(item.get("score") or 0)
+            except (TypeError, ValueError):
+                pass
+            best, best_score = url, score
+    return best
+
 DEFAULT_SYSTEM = """你是一个联网检索助手，可以调用工具查资料后再回答。
 
 规则：
@@ -101,6 +143,8 @@ DEFAULT_SYSTEM = """你是一个联网检索助手，可以调用工具查资料
     再用「姓名 + 该字段词」检索百科、访谈、报道等公开资料交叉核对；所有来源都没有时写未公开。
     预检索提示只是检索线索不是证据：答案里的专名、昵称、编号必须来自本轮工具抓到的材料，
     不得照抄只在预检索提示里出现、与材料无关的候选。
+    抓取结果给出「本页关键链接」（更新日志/历史记录/账号主页/完整列表等入口）时，
+    直接 web_fetch 结果里给出的那个地址，不要自己猜路径或拼 ?log=all 这类查询参数。
 12. 题干用「」或引号括起的名字是整体专名（博主名/账号名/作品名），检索时整体使用，
     不要拆成单字或拼音——拆开容易撞上词典页和同名品牌。
 13. 问「获赞最高/播放量最高/排名第一的那条讲什么」时，答案在那条具体条目里：
@@ -188,14 +232,15 @@ SYNTH_SYSTEM = """你是检索结果的汇总员。用户会给你题干和已�
    按题干单位换算。不要因为搜索摘要里没有这个数就回答「未披露」。
 13. 只输出字段值本身。不写「材料不足 / 需要进一步核对 / 无法抄录 / 根据搜索结果」这类
     过程说明，不解释为什么没找到，也不复述题干；材料不完整时只给材料里最接近的候选值。
-14. 问「涉及什么领域」只写一个最核心的领域词本身（不超过 8 字，如「法律」「零售商业」），
-    不加「领域」二字、不并列多个领域、不展开具体案件、视频情节或括号解释；
+14. 问「涉及什么领域」只写一个**上位领域**词（学科/行业大类，2-6 字，优先用材料原文已有的
+    概括词，用简体中文）：例如讨论法律案件/判决应写「法律」，不要写「交通」「交通事故」
+    这种具体事件/案件/商品/地名；不加「领域」二字、不并列多个领域、不展开具体情节或括号解释。
     同一问项的并列数值用「、」连接（如「12、34」），不同问项用「；」分隔，不写换算或推导过程。
 15. 题干要求「原样抄录某字段」时，只抄该字段原文，不加引号、不翻译、不改写大小写或标点。
 16. 只写值，不写句子：问姓名只写「张三」，不写「第一作者：张三」；问比例只写「42%」，
-    不写「某过滤移除了 42% 的 token」；问领域只写「法律」，不写「法律领域（……）」或
-    「零售商业、超市经营与企业经营管理领域」；问代码/编号只写代码本身，不写「Layout 代码」
-    这类栏目名；并列数值写「12、34」，不写「12 和 34」，也不写换算或推导过程。
+    不写「某过滤移除了 42% 的 token」；问领域只写上位领域词本身，不写「……领域（……）」或
+    多个并列领域；问代码/编号只写代码本身，不写「Layout 代码」这类栏目名；
+    并列数值写「12、34」，不写「12 和 34」，也不写换算或推导过程。
 17. 预检索提示只是检索线索，不是证据：答案里的专名、昵称、编号必须能在本轮抓取到的正文或
     检索结果里找到，不得照抄只在预检索提示或初稿里出现、与已抓到材料无关的候选。
 18. 某个问项在材料里确实没有时，该问项只写「未公开」，不写「主页未公开标注」「材料中未见」
@@ -270,10 +315,18 @@ def _verify_material(evidence: list[str], limit: int = 60000) -> str:
     return "\n\n".join(items)[:limit]
 
 
+_FALLBACK_SKIP_RE = re.compile(
+    r"\d+\s*字\s*·\s*(?:high|medium|low)|^=====|^第\s*\d+\s*份|^\[(?:web_|补充|强制|hk_)|"
+    r"^https?://|^本页|^\d+\.\s*\[|^\|",
+    re.I,
+)
+
+
 def _fallback_from_evidence(query: str, evidence: list[str]) -> str:
     """汇总模型连续返回空时的最后兜底：从正文里挑一句带具体值的候选。
 
     只从已经抓到的材料里取，不生成新事实；优先带日期/数字、且含题干字段词的行。
+    页面标题/字数/质量这类元信息行不是正文，不能当答案（否则会答出「标题 · 2000 字 · high」）。
     """
     if not evidence:
         return ""
@@ -286,6 +339,8 @@ def _fallback_from_evidence(query: str, evidence: list[str]) -> str:
         for line in item.splitlines():
             line = line.strip(" ·-—\t")
             if not (8 <= len(line) <= 120):
+                continue
+            if _FALLBACK_SKIP_RE.search(line):
                 continue
             if not re.search(r"\d", line):
                 continue
@@ -864,6 +919,8 @@ class Agent:
         evidence: list[str] = [f"[预检索答案]\n{seed}"] if seed else []
         seen_calls: dict[str, str] = {}
         page_image_urls: list[str] = []
+        attempted_urls: set[str] = set()
+        auto_followed = 0
         called_image_tool = False
         nudged = False
         sources: list[dict] = []
@@ -1012,9 +1069,11 @@ class Agent:
             )
 
             round_image_refs: list[str] = []
+            round_auto_notes: list[str] = []
             for call in reply.tool_calls:
                 function = call.get("function") or {}
                 name = function.get("name", "")
+                follow_target = ""
                 if calls_made >= max_calls:
                     # 必须给每个 tool_call 回一条消息，否则下一次请求的结构不合法
                     messages.append(
@@ -1052,6 +1111,10 @@ class Agent:
                     name=name,
                     arguments=args,
                 )
+                if name == "web_fetch":
+                    for candidate in [args.get("url"), *(args.get("urls") or [])]:
+                        if isinstance(candidate, str) and candidate.strip():
+                            attempted_urls.add(candidate.strip().split("#")[0])
                 result = self.registry.call(name, args, context)
                 calls_made += 1
                 seen_calls[signature] = name
@@ -1081,6 +1144,10 @@ class Agent:
                             url = image.get("url") if isinstance(image, dict) else image
                             if isinstance(url, str) and url and url not in page_image_urls:
                                 page_image_urls.append(url)
+                    # 页面里的更新日志/账号主页入口：题干正好问这类字段时，自动跟读一跳，
+                    # 不依赖模型自己猜地址或拼查询参数（跟读结果同时进证据池与对话）。
+                    if auto_followed < _AUTO_FOLLOW_PER_QUERY:
+                        follow_target = _auto_follow_link(query, pages_seen, attempted_urls)
                 summary, found = tool_summary(name, result)
                 if result.ok:
                     sources.extend(found)
@@ -1105,6 +1172,55 @@ class Agent:
                         "content": content,
                     }
                 )
+                if follow_target and calls_made < max_calls and auto_followed < _AUTO_FOLLOW_PER_QUERY:
+                    attempted_urls.add(follow_target)
+                    auto_followed += 1
+                    follow_args = {"url": follow_target, "max_chars": 6000}
+                    bus.emit(
+                        "tool",
+                        "running",
+                        f"web_fetch {follow_target[:120]}",
+                        name="web_fetch",
+                        arguments=follow_args,
+                        summary="自动跟读关键链接",
+                    )
+                    follow_result = self.registry.call("web_fetch", follow_args, context)
+                    calls_made += 1
+                    if follow_result is not None and follow_result.ok:
+                        follow_content = follow_result.content or ""
+                        evidence.append(
+                            "[补充页面 关键链接 "
+                            + json.dumps({"url": follow_target}, ensure_ascii=False)
+                            + "]\n"
+                            + follow_content
+                        )
+                        _summary, follow_found = tool_summary("web_fetch", follow_result)
+                        sources.extend(follow_found)
+                        round_auto_notes.append(
+                            f"已自动跟读本页关键链接（{follow_target}）：\n{follow_content[:3000]}"
+                        )
+                        trace.counters["auto_follow"] = int(trace.counters.get("auto_follow") or 0) + 1
+                        bus.emit(
+                            "tool",
+                            "ok",
+                            follow_content[:160],
+                            name="web_fetch",
+                            arguments=follow_args,
+                            summary="已自动跟读关键链接",
+                            elapsed_ms=follow_result.elapsed_ms,
+                        )
+                    else:
+                        bus.emit(
+                            "tool",
+                            "error",
+                            (getattr(follow_result, "error", "") or "抓取失败")[:160],
+                            name="web_fetch",
+                            arguments=follow_args,
+                            summary="自动跟读失败",
+                        )
+
+            if round_auto_notes:
+                messages.append({"role": "user", "content": "\n\n".join(round_auto_notes)})
 
             # attach_image 只把图片记进 context.images，循环里模型只看到「已读入 XX KB」；
             # 如果还有下一轮，紧跟在工具结果后补一条真正带图的 user 消息，让模型这一轮就能看图判断。

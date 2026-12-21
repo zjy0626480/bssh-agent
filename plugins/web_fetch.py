@@ -65,6 +65,20 @@ def setup(settings: dict) -> None:
     _SETTINGS.update(settings or {})
 
 
+def _key_link_rows(page: dict, limit: int = 4) -> str:
+    links = page.get("key_links") or []
+    if not links:
+        return ""
+    rows = "\n".join(
+        f"{number}. [{item.get('kind') or '关键链接'}] {item.get('text') or ''} → {item.get('url')}"
+        for number, item in enumerate(links[:limit], 1)
+    )
+    return (
+        "本页关键链接（页面里的更新日志/历史记录/账号主页/完整列表入口；"
+        "题干问到这些信息时直接 web_fetch 以下地址，不要自己猜路径或查询参数）：\n" + rows
+    )
+
+
 def _format_multi(pages: list[dict], query: str = "") -> ToolResult:
     """多页分别抓取的结果拼接：每页都给标题/字数/正文，失败的页也列清楚。"""
     ok_pages = [
@@ -103,6 +117,9 @@ def _format_multi(pages: list[dict], query: str = "") -> ToolResult:
                 for number, item in enumerate(images[: 6 if wants_visual else 3], 1)
             )
             body = f"{body}\n\n本页正文图片：\n{rows}"
+        key_rows = _key_link_rows(page, limit=3)
+        if key_rows:
+            body = f"{body}\n\n{key_rows}"
         blocks.append(
             f"===== 第 {index} 份 / 共传入 {len(pages)} 个地址 · "
             f"{page.get('title') or '(无标题)'} · {page.get('chars')} 字 · {page.get('quality')}\n"
@@ -243,6 +260,10 @@ def _handle(args: dict, ctx) -> ToolResult:
             hint = "本页正文图片（问题问到图里内容时用 attach_image 读这些地址再回答）："
         body = f"{body}\n\n{hint}\n{rows}"
 
+    key_rows = _key_link_rows(page, limit=4)
+    if key_rows:
+        body = f"{body}\n\n{key_rows}"
+
     if _wants_extreme(query):
         body = (
             f"{body}\n\n极值定位钩子：本题问的是「最高赞/最高播放/排名第一」那一条的内容，"
@@ -285,7 +306,9 @@ def tools() -> list[ToolSpec]:
                 "若要把多个地址（翻页/多页列表）都分别读出，传 urls 并加 all_pages=true。"
                 "403 等反爬会自动换移动端 UA 与文本代理。"
                 "结果末尾会列出该页链到的公告/年报/PDF，需要原始数字时继续抓这些地址；"
-                "也会列出正文配图地址，题目问图里内容时用 attach_image 读图再答。"
+                "也会列出正文配图地址，题目问图里内容时用 attach_image 读图再答；"
+                "还会列出页面里的更新日志/历史记录/账号主页/完整列表等关键入口链接，"
+                "需要这些信息时直接抓这些地址，不要自己猜路径。"
             ),
             parameters={
                 "type": "object",
