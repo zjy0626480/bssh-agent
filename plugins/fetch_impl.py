@@ -2008,11 +2008,10 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
 
     text = _clean_lines(_collapse(text))
 
-    # 列表/归档页的条目都是链接，正文提取会只留导航栏：把条目块补回正文开头。
-    if len(list_entries) >= 3:
-        in_text = sum(1 for item in list_entries if item["date"] in text)
-        if len(text) < 1500 or in_text < len(list_entries) / 2:
-            text = _list_page_block(list_entries) + text
+    # 列表/归档页的条目都是链接，正文提取常混着大段导航栏；条目块始终放在最前面，
+    # 否则一旦正文超过截断阈值（或经多页/短 max_chars 裁剪）条目会被导航挤出可见区。
+    if len(list_entries) >= 3 and not text.startswith("【本页列表条目"):
+        text = _list_page_block(list_entries) + text
 
     # 页面正文过短 = 抓到的是 JS 骨架而非内容；若该站点在适配表里，改取其公开 JSON 接口
     if len(text) < SKELETON_CHARS:

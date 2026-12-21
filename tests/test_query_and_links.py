@@ -666,6 +666,34 @@ try:
     )
     check("fetch 返回列表条目与分页元信息", _page.get("list_meta") == {"current": 10, "total": 136}, str(_page.get("list_meta")))
 
+    # 长导航栏 + 小 max_chars：条目块必须仍置顶，不能被导航挤出可见区（多页并行短预算场景）
+    _long_nav = "".join(f'<a href="/nav{i}.htm">导航栏目名称{i}</a>' for i in range(180))
+    _long_list_html = (
+        '<html><head><title>本科生通知</title></head><body>'
+        f'<div class="nav">{_long_nav}</div>'
+        '<ul class="news">'
+        '<li><span>2024-09-27</span><a href="/cs/2024/0927/c22291a1/page.htm">关于2024年国庆假期调课的通知</a></li>'
+        '<li><span>2024-09-10</span><a href="/cs/2024/0910/c22291a2/page.htm">公共课重考安排</a></li>'
+        '<li><span>2024-08-28</span><a href="/cs/2024/0828/c22291a3/page.htm">公共体育课重考通知</a></li>'
+        '<li><span>2024-08-23</span><a href="/cs/2024/0823/c22291a4/page.htm">本科生教材发放通知</a></li>'
+        '</ul></body></html>'
+    )
+    _keep_get = fetch_impl.requests.get
+    fetch_impl.requests.get = lambda *a, **k: _FakeHtmlResponse(
+        _long_list_html, "https://www2.example.edu.cn/cs/22291/list13.htm"
+    )
+    _long_page = fetch_impl.fetch("https://www2.example.edu.cn/cs/22291/list13.htm", max_chars=900)
+    fetch_impl.requests.get = _keep_get
+    _long_text = _long_page.get("text", "")
+    check(
+        "长导航列表页条目块置顶且截断后仍完整可见",
+        _long_text.startswith("【本页列表条目")
+        and all(d in _long_text for d in ("2024-09-27", "2024-09-10", "2024-08-28", "2024-08-23"))
+        and _long_page.get("chars", 0) > 1000
+        and len(_long_page.get("list_entries") or []) == 4,
+        _long_text[:200],
+    )
+
     # Firecrawl 渲染降级：HTTP 429 后自动走 scrape，返回 markdown 正文
     import requests as _rq  # noqa: E402
 
