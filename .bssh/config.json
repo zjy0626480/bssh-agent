@@ -24,7 +24,7 @@
     ]
   },
   "budget": {
-    "deadline_s": 90
+    "deadline_s": 150
   },
   "plugins": {
     "dir": "plugins",
@@ -68,7 +68,7 @@
       "timeout": 15
     },
     "multimodal": {
-      "max_images": 2,
+      "max_images": 3,
       "inline": true,
       "max_bytes": 4000000
     },

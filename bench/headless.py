@@ -120,7 +120,7 @@ BENCH_SYSTEM_PROMPT = """你在参加联网检索评测。题目是随机下发�
   问姓名/昵称只写名字，问数量/比例只写「数值+必要单位」，问日期只写日期；
   不写「XX是」「第一作者：」「排名第一的是」这类主语、标签或谓语，不补充题干没问的解释、
   举例或括注；同一问项的并列数值用「、」连接（如「12、34」），不同问项用「；」分隔；
-- 问「涉及什么领域」只写领域名称，不展开具体情节或案件；要求「原样抄录某字段」时只抄原文；
+- 问「涉及什么领域」只写一个核心领域词，不加「领域」二字、不并列多个领域、不展开具体情节或案件；要求「原样抄录某字段」时只抄原文；
   问代码/编号只写代码/编号本身，不写「Layout 代码」这类栏目名；材料确实没有的问项只写「未公开」；
 - 预检索提示只是线索不是证据：答案里的专名、昵称、编号必须来自本轮工具抓到的材料，
   不得照抄只在预检索提示里出现、与材料无关的候选；
@@ -267,19 +267,32 @@ def main() -> int:
     if key:
         os.environ["DSH_BENCH_KEY"] = key
 
+    # 单题预算以配置 budget.deadline_s 为准（默认 150s），平台上限 180s 只作硬顶，
+    # 避免「评测 150s / 本地 90s」两套数字并存看混。
+    budget_conf = config.get("budget") or {}
+    try:
+        configured_deadline = float(budget_conf.get("deadline_s") or 0)
+    except (TypeError, ValueError):
+        configured_deadline = 0.0
+    deadline_s = (
+        min(configured_deadline, DEFAULT_DEADLINE_S)
+        if configured_deadline > 0
+        else DEFAULT_DEADLINE_S
+    )
+    log(f"单题时间预算 {deadline_s:.0f}s")
     try:
         if BENCH_MODE == "agent":
             result = index.run_agent(
                 prompt,
                 config=config,
-                deadline_s=DEFAULT_DEADLINE_S,
+                deadline_s=deadline_s,
                 system_prompt=BENCH_SYSTEM_PROMPT,
             )
         else:
             result = index.run_research(
                 prompt,
                 config=config,
-                deadline_s=DEFAULT_DEADLINE_S,
+                deadline_s=deadline_s,
             )
     except Exception as exc:  # 兜底：任何异常也要交出合法结构，避免本题直接判失败
         log(f"运行时异常：{type(exc).__name__}: {exc}")

@@ -305,7 +305,7 @@ def run_research(
     tools = config.get("tools", {})
 
     # 总预算：刷榜有单题时限，跑飞了宁可交半成品也不能超时判负
-    budget = float(deadline_s or cfg.get(config, "budget.deadline_s", 90) or 90)
+    budget = float(deadline_s or cfg.get(config, "budget.deadline_s", 150) or 150)
     deadline = time.monotonic() + budget
     trimmed: list[str] = []
 

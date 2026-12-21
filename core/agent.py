@@ -188,12 +188,13 @@ SYNTH_SYSTEM = """你是检索结果的汇总员。用户会给你题干和已�
    按题干单位换算。不要因为搜索摘要里没有这个数就回答「未披露」。
 13. 只输出字段值本身。不写「材料不足 / 需要进一步核对 / 无法抄录 / 根据搜索结果」这类
     过程说明，不解释为什么没找到，也不复述题干；材料不完整时只给材料里最接近的候选值。
-14. 问「涉及什么领域」只写领域名称（可带「领域」二字），不展开具体案件、视频情节或括号解释；
+14. 问「涉及什么领域」只写一个最核心的领域词本身（不超过 8 字，如「法律」「零售商业」），
+    不加「领域」二字、不并列多个领域、不展开具体案件、视频情节或括号解释；
     同一问项的并列数值用「、」连接（如「12、34」），不同问项用「；」分隔，不写换算或推导过程。
 15. 题干要求「原样抄录某字段」时，只抄该字段原文，不加引号、不翻译、不改写大小写或标点。
 16. 只写值，不写句子：问姓名只写「张三」，不写「第一作者：张三」；问比例只写「42%」，
-    不写「某过滤移除了 42% 的 token」；问领域只写「法律」，不写「法律领域（……）」
-    （题干明确要求带「领域」时可写「法律领域」）；问代码/编号只写代码本身，不写「Layout 代码」
+    不写「某过滤移除了 42% 的 token」；问领域只写「法律」，不写「法律领域（……）」或
+    「零售商业、超市经营与企业经营管理领域」；问代码/编号只写代码本身，不写「Layout 代码」
     这类栏目名；并列数值写「12、34」，不写「12 和 34」，也不写换算或推导过程。
 17. 预检索提示只是检索线索，不是证据：答案里的专名、昵称、编号必须能在本轮抓取到的正文或
     检索结果里找到，不得照抄只在预检索提示或初稿里出现、与已抓到材料无关的候选。
@@ -749,6 +750,31 @@ def tool_summary(name: str, result) -> tuple[str, list[dict]]:
     return (" ".join(content.split())[:60] or "完成"), []
 
 
+def _flatten_image_messages(messages: list[dict]) -> bool:
+    """把消息里的多模态 content（含图片）退化成纯文本，返回是否有改动。
+
+    平台下发的模型未必支持图片输入：在 agent 循环里追加带图 user 消息后，
+    若下一轮请求因图片报错，就把图片降级成文字占位再重试一次，
+    不能让「看得到图」反而把整个循环打挂。
+    """
+    changed = False
+    for message in messages:
+        content = message.get("content")
+        if not isinstance(content, list):
+            continue
+        pieces: list[str] = []
+        for part in content:
+            if not isinstance(part, dict):
+                continue
+            if part.get("type") == "text":
+                pieces.append(str(part.get("text") or ""))
+            elif part.get("type") == "image_url":
+                pieces.append("[图片已附加，但当前模型不支持图片输入，无法直接看图]")
+        message["content"] = "\n".join(piece for piece in pieces if piece)
+        changed = True
+    return changed
+
+
 class Agent:
     def __init__(self, config: dict, registry: Registry) -> None:
         self.config = config
@@ -926,6 +952,17 @@ class Agent:
                 timeout=min(remaining, 90.0) if remaining else None,
                 max_tokens=round_max_tokens,
             )
+            if not reply.ok and _flatten_image_messages(messages):
+                # 模型不支持图片输入时，去掉多模态段落再试一次（只降级、不丢工具结果）
+                trace.counters["image_fallback"] = int(trace.counters.get("image_fallback") or 0) + 1
+                bus.emit("round", "warn", "模型不接受图片输入，已降级为纯文本重试")
+                reply = llm.chat(
+                    self.config,
+                    messages,
+                    tools=schemas,
+                    timeout=min(remaining, 90.0) if remaining else None,
+                    max_tokens=round_max_tokens,
+                )
             if not reply.ok:
                 trace.counters["llm_error"] = int(trace.counters.get("llm_error") or 0) + 1
                 # 已经有抓到的材料时绝不直接放弃：本轮对话模型可能只是推理被截断
@@ -974,6 +1011,7 @@ class Agent:
                 }
             )
 
+            round_image_refs: list[str] = []
             for call in reply.tool_calls:
                 function = call.get("function") or {}
                 name = function.get("name", "")
@@ -1017,8 +1055,17 @@ class Agent:
                 result = self.registry.call(name, args, context)
                 calls_made += 1
                 seen_calls[signature] = name
-                if name == "attach_image":
+                if name == "attach_image" and result.ok:
                     called_image_tool = True
+                    payload_data = getattr(result, "data", None) or {}
+                    loaded = [
+                        item.get("ref")
+                        for item in (payload_data.get("images") or [])
+                        if isinstance(item, dict) and item.get("ref")
+                    ]
+                    for ref in loaded:
+                        if isinstance(ref, str) and ref and ref not in round_image_refs:
+                            round_image_refs.append(ref)
                 if name == "web_fetch" and result.ok:
                     payload_data = getattr(result, "data", None) or {}
                     pages_seen: list[dict] = []
@@ -1058,6 +1105,22 @@ class Agent:
                         "content": content,
                     }
                 )
+
+            # attach_image 只把图片记进 context.images，循环里模型只看到「已读入 XX KB」；
+            # 如果还有下一轮，紧跟在工具结果后补一条真正带图的 user 消息，让模型这一轮就能看图判断。
+            if round_image_refs:
+                note = (
+                    "刚读入的图片已随本条消息附上（"
+                    + "、".join(round_image_refs[:3])
+                    + "）。请直接看图核对图内文字、数值、表格或榜单；"
+                    "信息够了就按最终输出要求作答，确需补查再调用工具。"
+                )
+                image_content = self._image_content(note, round_image_refs)
+                if isinstance(image_content, list):
+                    messages.append({"role": "user", "content": image_content})
+                    trace.counters["loop_images"] = int(trace.counters.get("loop_images") or 0) + len(
+                        round_image_refs
+                    )
 
             if calls_made >= max_calls:
                 messages.append(

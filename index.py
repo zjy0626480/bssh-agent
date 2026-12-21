@@ -250,6 +250,28 @@ _PCT_QUERY_RE = re.compile(r"多少比例|比例[^，。？?]{0,6}多少|百分�
 _PCT_VALUE_RE = re.compile(r"\d+(?:\.\d+)?\s*%")
 _EXPLANATORY_PAREN_RE = re.compile(r"[（(]([^（）()]*)[)）]")
 _LABEL_COLON_RE = re.compile(r"^([^：:]{1,24})[：:]\s*(.+)$")
+_DOMAIN_QUERY_RE = re.compile(
+    r"(?:什么|哪个|哪一|哪些|何种)领域|涉及.{0,8}领域|属于.{0,8}领域|领域(?:是|为)?(?:什么|哪)"
+)
+
+
+def _tighten_domain(text: str) -> str:
+    """领域题收敛成一个核心领域词，降低「并列多个领域 / 带例子 / 带领域后缀」造成的错配。"""
+    raw = (text or "").strip(" ，,。；;")
+    if not raw:
+        return ""
+    body = re.sub(r"^(?:该|其|这个|这|主要|属于|涉及|是|为)+", "", raw).strip()
+    body = re.sub(r"(?:领域|領域)$", "", body).strip(" ，,。；;")
+    # 「颱風與水災等氣象災害」这类「例子 + 等 + 类别」只取等后面的类别词
+    if "等" in body:
+        after = body.rsplit("等", 1)[1].strip(" ，,。；;")
+        if 2 <= len(after) <= 16:
+            body = after
+    # 并列多个领域只保留最核心的第一项（「零售商业、超市经营与企业经营管理」→「零售商业」）
+    first = re.split(r"[、，,；;]|或者|以及|和|与|及", body, maxsplit=1)[0].strip(" ，,。；;")
+    if first:
+        body = first
+    return body
 
 
 def _tighten_answer(query: str, text: str) -> str:
@@ -328,6 +350,8 @@ def _tighten_answer(query: str, text: str) -> str:
             "",
             part,
         )
+        if len(parts) == 1 and _DOMAIN_QUERY_RE.search(query or ""):
+            part = _tighten_domain(part)
         part = part.strip(" ，,。；;")
         if part:
             cleaned.append(part)

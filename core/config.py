@@ -38,6 +38,7 @@ DEFAULTS: dict[str, Any] = {
         "system_prompt": "",
         "answer_style": "concise",
     },
+    "budget": {"deadline_s": 150},
     "plugins": {
         "dir": "plugins",
         "enabled": ["time", "web_search", "web_fetch", "multimodal", "memory"],
@@ -50,7 +51,7 @@ DEFAULTS: dict[str, Any] = {
             "cache_ttl": 300,
         },
         "web_fetch": {"max_chars": 3000, "timeout": 18, "tries": 3},
-        "multimodal": {"max_images": 2, "inline": True, "max_bytes": 4000000},
+        "multimodal": {"max_images": 3, "inline": True, "max_bytes": 4000000},
         "memory": {"path": "var/memory.jsonl", "recall": 3},
         "browser": {"engine": "auto", "timeout": 20, "headless": True},
     },

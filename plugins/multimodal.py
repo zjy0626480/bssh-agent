@@ -20,7 +20,7 @@ from urllib.parse import urlparse
 from core.types import ToolResult, ToolSpec
 
 NAME = "multimodal"
-_SETTINGS: dict = {"max_images": 2, "inline": True, "max_bytes": 4_000_000}
+_SETTINGS: dict = {"max_images": 3, "inline": True, "max_bytes": 4_000_000}
 
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
 # 图床防盗链：部分图片 CDN 只接受来自自家站点的 Referer（否则 403/空响应）。
@@ -59,7 +59,7 @@ def _looks_like_image(url: str) -> bool:
 
 def extract_images(text: str, limit: int | None = None) -> list[str]:
     """从一段文字里找图片引用，按出现顺序去重。"""
-    limit = int(limit or _SETTINGS.get("max_images", 2))
+    limit = int(limit or _SETTINGS.get("max_images", 3))
     found: list[str] = []
 
     for match in MARKDOWN_IMAGE_RE.findall(text or ""):
@@ -234,7 +234,7 @@ def build_content(text: str, images: list[str]) -> list[dict]:
     """拼成 OpenAI 多模态 content；inline=False 时直接传 URL。"""
     parts: list[dict] = [{"type": "text", "text": text}]
     inline = bool(_SETTINGS.get("inline", True))
-    for ref in images[: int(_SETTINGS.get("max_images", 2))]:
+    for ref in images[: int(_SETTINGS.get("max_images", 3))]:
         url = ref
         if inline:
             uri, error = to_data_uri(ref)
@@ -280,7 +280,7 @@ HOOKS = {
 
 def _handle_attach(args: dict, ctx) -> ToolResult:
     refs = args.get("refs") or ([args["ref"]] if args.get("ref") else [])
-    refs = [r for r in refs if isinstance(r, str) and r.strip()][: int(_SETTINGS.get("max_images", 2))]
+    refs = [r for r in refs if isinstance(r, str) and r.strip()][: int(_SETTINGS.get("max_images", 3))]
     if not refs:
         return ToolResult(ok=False, error="需要图片链接或本地路径")
 

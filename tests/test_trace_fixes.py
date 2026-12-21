@@ -50,7 +50,19 @@ _t3 = index._tighten_answer(
     "知乎某答主获赞最高的回答涉及什么领域？",
     "法律领域（交通事故责任认定与侵权责任纠纷）",
 )
-check("去掉不含数字的说明性括注", _t3 == "法律领域", _t3)
+check("领域题去掉括注并收敛为领域词", _t3 == "法律", _t3)
+
+_t3b = index._tighten_answer(
+    "知乎某答主获赞最高的回答是什么领域？",
+    "零售商业、超市经营与企业经营管理领域。",
+)
+check("领域题并列多项只保留核心领域", _t3b == "零售商业", _t3b)
+
+_t3c = index._tighten_answer(
+    "该频道播放量最高的视频涉及什么领域？",
+    "颱風與水災等氣象災害（環境議題）領域。",
+)
+check("领域题「例子+等+类别」取类别词", _t3c == "氣象災害", _t3c)
 
 _t4 = index._tighten_answer(
     "长安大学两篇论文的第一作者分别是谁？",
@@ -471,6 +483,157 @@ finally:
     agent_mod.find_gaps = _orig_find_gaps
     agent_mod.plan_queries = _orig_plan
     agent_mod.llm.chat = _orig_chat
+
+
+# ---------------------------------------------------------------- 7. attach_image 循环内带图
+class _FakeRegistryImg:
+    def schemas(self):
+        return [{"type": "function", "function": {"name": "attach_image"}}]
+
+    def names(self):
+        return ["attach_image"]
+
+    def run_hook(self, name, payload):
+        if name == "answer_content":
+            parts = [{"type": "text", "text": payload.get("content", "")}]
+            for ref in payload.get("images") or []:
+                parts.append({"type": "image_url", "image_url": {"url": ref}})
+            return {"content": parts}
+        return payload
+
+    def call(self, name, args, context):
+        ref = (args or {}).get("ref", "")
+        if ref and ref not in context.images:
+            context.images.append(ref)
+        return ToolResult(
+            ok=True,
+            content=f"{ref} 已读入（10 KB）",
+            data={"images": [{"ref": ref, "chars": 10000}], "refs": [ref], "errors": []},
+            elapsed_ms=5,
+        )
+
+
+_img_seen: list[list[dict]] = []
+
+
+def _fake_chat_img(config, messages, tools=None, model=None, **kwargs):
+    _img_seen.append(messages)
+    if tools and len(_img_seen) == 1:
+        return agent_mod.llm.Reply(
+            ok=True,
+            text="先看图片",
+            model="fake",
+            tool_calls=[
+                {
+                    "id": "img1",
+                    "type": "function",
+                    "function": {
+                        "name": "attach_image",
+                        "arguments": json.dumps({"ref": "https://img.example/chart.png"}),
+                    },
+                }
+            ],
+        )
+    if tools:
+        return agent_mod.llm.Reply(ok=True, text="图中最高 12", model="fake")
+    return agent_mod.llm.Reply(ok=True, text="12", model="fake")
+
+
+agent_mod.llm.chat = _fake_chat_img
+try:
+    _inst_img = agent_mod.Agent(
+        {"agent": {"max_rounds": 2, "max_tool_calls": 3}, "llm": {"max_tokens": 1200}},
+        _FakeRegistryImg(),
+    )
+    _res_img = _inst_img.ask("图里最高的是多少？", deadline_s=120)
+finally:
+    agent_mod.llm.chat = _orig_chat
+
+_img_second = _img_seen[1] if len(_img_seen) > 1 else []
+_img_last = _img_second[-1] if _img_second else {}
+check(
+    "attach_image 后在循环内追加带图 user 消息",
+    isinstance(_img_last.get("content"), list)
+    and any(
+        part.get("type") == "image_url"
+        and (part.get("image_url") or {}).get("url") == "https://img.example/chart.png"
+        for part in (_img_last.get("content") or [])
+        if isinstance(part, dict)
+    ),
+    str(_img_last)[:160],
+)
+check(
+    "循环带图计数并入 trace",
+    int(((_res_img.get("trace") or {}).get("counters") or {}).get("loop_images") or 0) == 1,
+    str(((_res_img.get("trace") or {}).get("counters") or {})),
+)
+
+# 模型不支持图片输入时：自动降级纯文本重试，不把循环打挂
+_fallback_calls: list[list[dict]] = []
+
+
+def _fake_chat_no_vision(config, messages, tools=None, model=None, **kwargs):
+    _fallback_calls.append(messages)
+    if tools and len(_fallback_calls) == 1:
+        return agent_mod.llm.Reply(
+            ok=True,
+            text="先看图片",
+            model="fake",
+            tool_calls=[
+                {
+                    "id": "img2",
+                    "type": "function",
+                    "function": {
+                        "name": "attach_image",
+                        "arguments": json.dumps({"ref": "https://img.example/chart.png"}),
+                    },
+                }
+            ],
+        )
+    if tools and len(_fallback_calls) == 2 and isinstance((messages[-1] or {}).get("content"), list):
+        return agent_mod.llm.Reply(ok=False, error="image_url unsupported", model="fake")
+    if tools:
+        return agent_mod.llm.Reply(ok=True, text="图中最高 12", model="fake")
+    return agent_mod.llm.Reply(ok=True, text="12", model="fake")
+
+
+agent_mod.llm.chat = _fake_chat_no_vision
+try:
+    _inst_nv = agent_mod.Agent(
+        {"agent": {"max_rounds": 2, "max_tool_calls": 3}, "llm": {"max_tokens": 1200}},
+        _FakeRegistryImg(),
+    )
+    _res_nv = _inst_nv.ask("图里最高的是多少？", deadline_s=120)
+finally:
+    agent_mod.llm.chat = _orig_chat
+
+_nv_last = (_fallback_calls[2][-1] if len(_fallback_calls) > 2 else {})
+check(
+    "模型不支持图片时降级纯文本重试成功",
+    bool(_res_nv.get("ok"))
+    and "12" in str(_res_nv.get("answer"))
+    and isinstance(_nv_last.get("content"), str)
+    and int(((_res_nv.get("trace") or {}).get("counters") or {}).get("image_fallback") or 0) == 1,
+    f"{_res_nv.get('answer')} | {str(_nv_last)[:80]}",
+)
+
+# ---------------------------------------------------------------- 8. 配置一致：max_images=3 / 预算 150
+from bench import headless as headless_mod  # noqa: E402
+from plugins import multimodal as multimodal_mod  # noqa: E402
+
+_cfg = index.load_config()
+check(
+    "multimodal 默认最多读 3 张图且配置一致",
+    int(multimodal_mod._SETTINGS.get("max_images") or 0) == 3
+    and int((_cfg.get("tools", {}).get("multimodal", {}) or {}).get("max_images") or 0) == 3,
+    str(_cfg.get("tools", {}).get("multimodal")),
+)
+check(
+    "单题预算统一为 150s（配置与 headless 一致）",
+    float(_cfg.get("budget", {}).get("deadline_s") or 0) == 150.0
+    and float(headless_mod.DEFAULT_DEADLINE_S) == 150.0,
+    f"{_cfg.get('budget')} / {headless_mod.DEFAULT_DEADLINE_S}",
+)
 
 
 # ---------------------------------------------------------------- 汇总
