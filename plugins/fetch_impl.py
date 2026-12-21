@@ -26,7 +26,7 @@ import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
-from urllib.parse import urljoin, urlparse
+from urllib.parse import quote, urljoin, urlparse
 
 import requests
 from lxml import html as LH
@@ -1329,6 +1329,307 @@ def _json_fallback(url: str, timeout: float):
         return None
 
 
+# ---------------- 知乎登录态接口（仅当本机配置了 ZHIHU_COOKIE 时启用） ----------------
+# 知乎主页/回答列表页直连会返回 403 反爬页，未登录的 v4 接口只回 need_login；
+# 带上用户浏览器里的登录 Cookie 调公开接口即可读到回答列表（按赞同数排序）。
+# Cookie 只从环境变量 / 项目 .env 读取，不写死进代码、不出现在日志里。
+
+_ZHIHU_PEOPLE_RE = re.compile(r"^/(?:people|api/v4/members)/([^/?#]+)(?:/(answers))?/?$")
+_ZHIHU_ANSWER_RE = re.compile(r"^/(?:question/\d+/)?answer/(\d+)")
+_ZHIHU_LIST_INCLUDE = "data[*].question,excerpt,content,created_time,updated_time,comment_count"
+_ZHIHU_CACHE: dict[str, tuple[float, str, str]] = {}
+_ZHIHU_CACHE_TTL = 180.0
+_ZHIHU_LAST_CALL = 0.0
+_ZHIHU_MIN_GAP = 0.6
+
+
+def _zhihu_cookie() -> str:
+    """读取知乎登录 Cookie：ZHIHU_COOKIE 环境变量（或项目 .env 里的同名项）。
+
+    允许放入浏览器复制的请求 Cookie JSON（{"k":"v",...}）或带 "Cookie:" 前缀的
+    整串，统一归一化为请求头需要的 "k=v; k=v" 形式。未配置时返回空串。
+    """
+    raw = (os.environ.get("ZHIHU_COOKIE") or "").strip()
+    if not raw:
+        try:
+            from core.config import load_env_file
+
+            load_env_file()
+        except Exception:
+            pass
+        raw = (os.environ.get("ZHIHU_COOKIE") or "").strip()
+    if not raw:
+        return ""
+    if raw.lower().startswith("cookie:"):
+        raw = raw.split(":", 1)[1].strip()
+    if raw.startswith("{"):
+        try:
+            parsed_json = json.loads(raw)
+            if isinstance(parsed_json, dict):
+                raw = "; ".join(
+                    f"{key}={value}" for key, value in parsed_json.items() if str(value) != ""
+                )
+        except (ValueError, TypeError):
+            pass
+    return raw.replace("\r", "").replace("\n", "").strip()
+
+
+def _zhihu_get_json(target: str, cookie: str, referer: str, timeout: float) -> dict | None:
+    """带登录 Cookie 请求知乎 JSON 接口；相邻请求留一点间隔，避免触发风控。"""
+    global _ZHIHU_LAST_CALL
+    gap = _ZHIHU_MIN_GAP - (time.monotonic() - _ZHIHU_LAST_CALL)
+    if gap > 0:
+        time.sleep(gap)
+    try:
+        response = requests.get(
+            target,
+            headers={
+                "User-Agent": USER_AGENT.split(" dsh-tui-agent")[0],
+                "Cookie": cookie,
+                "Accept": "application/json, text/plain, */*",
+                "Accept-Language": "zh-CN,zh;q=0.9",
+                "Referer": referer,
+            },
+            timeout=(4, min(timeout, 12.0)),
+        )
+        _ZHIHU_LAST_CALL = time.monotonic()
+        if response.status_code != 200:
+            return None
+        payload = response.json()
+        return payload if isinstance(payload, dict) else None
+    except (requests.RequestException, ValueError):
+        _ZHIHU_LAST_CALL = time.monotonic()
+        return None
+
+
+def _plain_fragment(fragment: str) -> str:
+    """把回答 content 的 HTML 片段压成单段纯文本。"""
+    text = re.sub(r"<[^>]+>", " ", fragment or "")
+    for entity, char in (
+        ("&nbsp;", " "),
+        ("&amp;", "&"),
+        ("&lt;", "<"),
+        ("&gt;", ">"),
+        ("&quot;", '"'),
+        ("&#39;", "'"),
+    ):
+        text = text.replace(entity, char)
+    return _collapse(text)
+
+
+def _zhihu_answer_rows(
+    payload: dict, cookie: str, referer: str, timeout: float
+) -> tuple[list[dict], int]:
+    """把回答列表接口的 data 整理成条目，并给前几条补齐精确赞同数。"""
+    data = payload.get("data") or []
+    paging = payload.get("paging") or {}
+    totals = int(paging.get("totals") or len(data))
+    rows: list[dict] = []
+    for item in data:
+        if not isinstance(item, dict):
+            continue
+        question = item.get("question") or {}
+        content = _plain_fragment(item.get("content") or "")
+        excerpt = _plain_fragment(item.get("excerpt") or "")
+        rows.append(
+            {
+                "id": str(item.get("id") or ""),
+                "votes": item.get("voteup_count"),
+                "comments": item.get("comment_count"),
+                "question": str(question.get("title") or "").strip(),
+                "qid": str(question.get("id") or ""),
+                "text": content or excerpt,
+            }
+        )
+    # 列表接口不返回 voteup_count，只对前几条单条查询补齐（连续失败就停，避免刷接口）
+    failed = 0
+    for row in rows[:3]:
+        if isinstance(row["votes"], int) or not row["id"]:
+            continue
+        extra = _zhihu_get_json(
+            f"https://www.zhihu.com/api/v4/answers/{row['id']}?include=voteup_count,comment_count",
+            cookie,
+            referer,
+            timeout,
+        )
+        if not extra:
+            failed += 1
+            if failed >= 2:
+                break
+            continue
+        if isinstance(extra.get("voteup_count"), int):
+            row["votes"] = extra["voteup_count"]
+        if isinstance(extra.get("comment_count"), int):
+            row["comments"] = extra["comment_count"]
+    known = sorted(
+        (row for row in rows if isinstance(row["votes"], int)), key=lambda row: -row["votes"]
+    )
+    unknown = [row for row in rows if not isinstance(row["votes"], int)]
+    return known + unknown, totals
+
+
+def _zhihu_render(rows: list[dict], totals: int) -> str:
+    has_unknown = any(not isinstance(row["votes"], int) for row in rows)
+    lines = [f"【知乎回答列表（按赞同数从高到低排序；共 {totals} 条回答，取自登录态接口）】"]
+    if has_unknown:
+        lines.append("（前几条为精确赞同数；接口未逐条给出其余条目的赞同数，顺序已按赞同数排序）")
+    for position, row in enumerate(rows[:12], 1):
+        if isinstance(row["votes"], int):
+            prefix = f"{position}. 赞同 {row['votes']} · "
+            if isinstance(row["comments"], int):
+                prefix += f"评论 {row['comments']} · "
+            lines.append(f"{prefix}问题：{row['question'] or '（无标题）'}")
+        else:
+            tail = f" · 评论 {row['comments']}" if isinstance(row["comments"], int) else ""
+            lines.append(f"{position}. 问题：{row['question'] or '（无标题）'}{tail}")
+        body = row["text"] or ""
+        if body and position <= 3:
+            snippet_len = 500 if position == 1 else 240
+            snippet = body[:snippet_len] + ("…" if len(body) > snippet_len else "")
+            lines.append(f"   回答正文摘录：{snippet}")
+        if row["qid"] and row["id"]:
+            lines.append(
+                f"   链接：https://www.zhihu.com/question/{row['qid']}/answer/{row['id']}"
+            )
+        elif row["id"]:
+            lines.append(f"   链接：https://www.zhihu.com/answer/{row['id']}")
+    if len(rows) > 12:
+        lines.append(f"（其余 {len(rows) - 12} 条未列出）")
+    return "\n".join(lines)
+
+
+def _zhihu_cookie_fetch(
+    url: str, max_chars: int, timeout: float, focus: str = ""
+) -> dict | None:
+    """知乎个人主页 / 回答列表 / 单条回答的登录态接口通道。
+
+    只在本机配置了 ZHIHU_COOKIE 且 URL 命中知乎对应页面时生效；接口被拒/限流
+    返回 None，交回原有的抓取与兜底流程。
+    """
+    parsed = urlparse(url)
+    host = (parsed.netloc or "").lower()
+    if host not in ("www.zhihu.com", "zhihu.com", "m.zhihu.com"):
+        return None
+    path = parsed.path or ""
+    people = _ZHIHU_PEOPLE_RE.match(path)
+    answer_page = _ZHIHU_ANSWER_RE.match(path)
+    if not people and not answer_page:
+        return None
+    cookie = _zhihu_cookie()
+    if not cookie:
+        return None
+
+    started = time.perf_counter()
+    if answer_page:
+        answer_id = answer_page.group(1)
+        cache_key = f"zhihu:answer:{answer_id}"
+        cached = _ZHIHU_CACHE.get(cache_key)
+        if cached and time.monotonic() - cached[0] < _ZHIHU_CACHE_TTL:
+            text, title = cached[1], cached[2]
+        else:
+            referer = f"https://www.zhihu.com/answer/{answer_id}"
+            payload = _zhihu_get_json(
+                f"https://www.zhihu.com/api/v4/answers/{answer_id}"
+                "?include=content,voteup_count,comment_count,thanks_count,question,author",
+                cookie,
+                referer,
+                timeout,
+            )
+            if not payload:
+                return None
+            question = payload.get("question") or {}
+            author = payload.get("author") or {}
+            title = str(question.get("title") or "知乎回答").strip()
+            head = [f"【知乎回答（登录态接口）】问题：{title}"]
+            counts = []
+            if isinstance(payload.get("voteup_count"), int):
+                counts.append(f"赞同 {payload['voteup_count']}")
+            if isinstance(payload.get("comment_count"), int):
+                counts.append(f"评论 {payload['comment_count']}")
+            if isinstance(payload.get("thanks_count"), int):
+                counts.append(f"感谢 {payload['thanks_count']}")
+            if counts:
+                head.append(" · ".join(counts))
+            if author.get("name"):
+                head.append(f"作者：{author['name']}")
+            body = _plain_fragment(payload.get("content") or "")
+            text = "\n".join(head) + "\n回答正文：\n" + (body or "（接口未返回正文）")
+            _ZHIHU_CACHE[cache_key] = (time.monotonic(), text, title)
+    else:
+        token = people.group(1)
+        wants_answers = bool(people.group(2))
+        cache_key = f"zhihu:{token}:{'answers' if wants_answers else 'profile'}"
+        cached = _ZHIHU_CACHE.get(cache_key)
+        if cached and time.monotonic() - cached[0] < _ZHIHU_CACHE_TTL:
+            text, title = cached[1], cached[2]
+        else:
+            referer = f"https://www.zhihu.com/people/{token}/answers"
+            payload = _zhihu_get_json(
+                f"https://www.zhihu.com/api/v4/members/{token}/answers?include="
+                f"{quote(_ZHIHU_LIST_INCLUDE)}&limit=20&offset=0&sort_by=voteups",
+                cookie,
+                referer,
+                timeout,
+            )
+            if not payload or "data" not in payload:
+                return None
+            rows, totals = _zhihu_answer_rows(payload, cookie, referer, timeout)
+            text = _zhihu_render(rows, totals)
+            title = f"知乎用户 {token} 的回答（按赞同数排序）"
+            if not wants_answers:
+                # 主页页顺带补上昵称/一句话介绍/简介：问「这个人是什么领域」时以主页字段为准
+                profile = _zhihu_get_json(
+                    f"https://www.zhihu.com/api/v4/members/{token}"
+                    "?include=name,headline,description,answer_count,articles_count,follower_count",
+                    cookie,
+                    referer,
+                    timeout,
+                )
+                if profile:
+                    name = str(profile.get("name") or token)
+                    title = f"{name} 的知乎主页"
+                    head = [f"【知乎个人主页】昵称：{name}"]
+                    for label, key in (("一句话介绍", "headline"), ("简介", "description")):
+                        value = str(profile.get(key) or "").strip()
+                        if value:
+                            head.append(f"{label}：{value[:300]}")
+                    for label, key in (
+                        ("回答数", "answer_count"),
+                        ("文章数", "articles_count"),
+                        ("关注者", "follower_count"),
+                    ):
+                        if isinstance(profile.get(key), int):
+                            head.append(f"{label}：{profile[key]}")
+                    text = "\n".join(head) + "\n\n" + text
+            _ZHIHU_CACHE[cache_key] = (time.monotonic(), text, title)
+
+    if focus and len(text) > max_chars:
+        focused = _focus_window(text, focus, max(max_chars, 6000))
+        if focused != text:
+            text = focused
+    total_chars = len(text)
+    paragraphs = text.count("\n") + 1 if text else 0
+    return {
+        "ok": True,
+        "url": url,
+        "status": 200,
+        "content_type": "application/json",
+        "title": title,
+        "chars": total_chars,
+        "paragraphs": paragraphs,
+        "quality": _quality(total_chars, paragraphs),
+        "truncated": total_chars > max_chars,
+        "text": text[:max_chars],
+        "doc_links": [],
+        "page_images": [],
+        "list_links": [],
+        "list_entries": [],
+        "list_meta": {},
+        "elapsed_ms": int((time.perf_counter() - started) * 1000),
+        "via": "zhihu-cookie-api",
+    }
+
+
 def _flatten_json(data, prefix: str = "", depth: int = 0) -> list[str]:
     """把 JSON 压成 key: value 的清单。
 
@@ -1385,6 +1686,10 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
             "dead_host": True,
             "elapsed_ms": 0,
         }
+    # 知乎主页/回答页直连会撞 403 反爬；配置了登录 Cookie 时直接走接口拿排序后的回答列表
+    zhihu_page = _zhihu_cookie_fetch(url, max_chars=max_chars, timeout=timeout, focus=focus)
+    if zhihu_page is not None:
+        return zhihu_page
     # 部分站点只对移动端 UA 放行（桌面 UA 必 403），按域名级规则切换
     agent_ua = ANTI_BOT_UA if _wants_mobile_ua(url) else USER_AGENT
 

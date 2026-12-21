@@ -990,6 +990,158 @@ check(
     f"many={_many_calls['n']} best={_best_calls['n']} multi={(_multi_out.content or '')[:160]}",
 )
 
+# ---------------------------------------------------------------- 知乎登录态接口（离线 mock）
+import json as _zh_json  # noqa: E402
+import os as _zh_os  # noqa: E402
+
+
+class _ZhResp:
+    def __init__(self, payload, status=200):
+        self._payload = payload
+        self.status_code = status
+        self.headers = {"Content-Type": "application/json"}
+        self.encoding = "utf-8"
+
+    def json(self):
+        return self._payload
+
+
+_zh_list_payload = {
+    "paging": {"totals": 33, "is_end": False, "is_start": True},
+    "data": [
+        {
+            "id": "2001",
+            "comment_count": 120,
+            "question": {"id": "9001", "title": "问题甲"},
+            "content": "<p>" + "甲回答正文内容" * 30 + "</p>",
+            "excerpt": "摘要甲",
+        },
+        {
+            "id": "2002",
+            "comment_count": 80,
+            "question": {"id": "9002", "title": "问题乙"},
+            "content": "<p>" + "乙回答正文内容" * 30 + "</p>",
+            "excerpt": "摘要乙",
+        },
+    ],
+}
+_zh_votes = {"2001": 5200, "2002": 3100}
+_zh_calls: list[tuple[str, dict]] = []
+
+
+def _fake_zh_get(url, **kwargs):
+    _zh_calls.append((url, dict(kwargs.get("headers") or {})))
+    if "/api/v4/answers/" in url:
+        answer_id = url.split("/api/v4/answers/")[1].split("?")[0]
+        if answer_id in _zh_votes:
+            return _ZhResp({"voteup_count": _zh_votes[answer_id], "comment_count": 5})
+        return _ZhResp(
+            {
+                "voteup_count": 999,
+                "comment_count": 1,
+                "content": "<p>单条回答正文</p>",
+                "question": {"title": "问题丙"},
+                "author": {"name": "答主"},
+            }
+        )
+    if "/api/v4/members/demo-user/answers" in url:
+        return _ZhResp(_zh_list_payload)
+    if "/api/v4/members/demo-user?" in url:
+        return _ZhResp(
+            {
+                "name": "演示答主",
+                "headline": "演示领域",
+                "description": "简介",
+                "answer_count": 33,
+                "articles_count": 2,
+                "follower_count": 100,
+            }
+        )
+    return _ZhResp({}, 404)
+
+
+_orig_zh_get = fetch_impl.requests.get
+_orig_zh_cookie = fetch_impl._zhihu_cookie
+_orig_zh_gap = fetch_impl._ZHIHU_MIN_GAP
+_orig_zh_cache = dict(fetch_impl._ZHIHU_CACHE)
+
+_zh_os.environ["ZHIHU_COOKIE"] = _zh_json.dumps({"z_c0": "Z0=abc==", "_xsrf": "x1"})
+_zh_parsed = fetch_impl._zhihu_cookie()
+_zh_os.environ.pop("ZHIHU_COOKIE", None)
+check(
+    "知乎 Cookie 支持 JSON 归一化为请求头",
+    _zh_parsed == "z_c0=Z0=abc==; _xsrf=x1",
+    _zh_parsed,
+)
+
+try:
+    fetch_impl.requests.get = _fake_zh_get
+    fetch_impl._ZHIHU_MIN_GAP = 0.0
+    fetch_impl._ZHIHU_CACHE.clear()
+    _zh_os.environ["ZHIHU_COOKIE"] = "z_c0=test"
+    _zh_ans = fetch_impl.fetch("https://www.zhihu.com/people/demo-user/answers", max_chars=3000, timeout=5)
+    _zh_prof = fetch_impl.fetch("https://www.zhihu.com/people/demo-user", max_chars=3000, timeout=5)
+    _zh_single = fetch_impl.fetch("https://www.zhihu.com/question/9001/answer/3003", max_chars=3000, timeout=5)
+finally:
+    fetch_impl.requests.get = _orig_zh_get
+    fetch_impl._ZHIHU_MIN_GAP = _orig_zh_gap
+    fetch_impl._ZHIHU_CACHE.clear()
+    fetch_impl._ZHIHU_CACHE.update(_orig_zh_cache)
+    _zh_os.environ.pop("ZHIHU_COOKIE", None)
+
+_zh_ans_text = _zh_ans.get("text") or ""
+check(
+    "知乎回答列表走登录态接口并按赞同数排序",
+    _zh_ans.get("ok")
+    and _zh_ans.get("via") == "zhihu-cookie-api"
+    and "按赞同数从高到低" in _zh_ans_text
+    and "赞同 5200" in _zh_ans_text
+    and "问题甲" in _zh_ans_text
+    and _zh_ans_text.find("问题甲") < _zh_ans_text.find("问题乙")
+    and "https://www.zhihu.com/question/9001/answer/2001" in _zh_ans_text
+    and any(head.get("Cookie") == "z_c0=test" for _u, head in _zh_calls),
+    _zh_ans_text[:160],
+)
+check(
+    "知乎主页追加昵称/一句话介绍/简介",
+    _zh_prof.get("ok")
+    and "【知乎个人主页】昵称：演示答主" in (_zh_prof.get("text") or "")
+    and "一句话介绍：演示领域" in (_zh_prof.get("text") or ""),
+    (_zh_prof.get("text") or "")[:160],
+)
+check(
+    "知乎单条回答页用登录态接口取正文与赞同数",
+    _zh_single.get("ok")
+    and "单条回答正文" in (_zh_single.get("text") or "")
+    and "赞同 999" in (_zh_single.get("text") or "")
+    and "问题丙" in (_zh_single.get("text") or ""),
+    (_zh_single.get("text") or "")[:160],
+)
+
+_zh_calls_before = len(_zh_calls)
+try:
+    fetch_impl._zhihu_cookie = lambda: ""
+    _zh_nocookie = fetch_impl._zhihu_cookie_fetch("https://www.zhihu.com/people/demo-user/answers", 3000, 5)
+finally:
+    fetch_impl._zhihu_cookie = _orig_zh_cookie
+check(
+    "未配置知乎 Cookie 时不走登录态接口",
+    _zh_nocookie is None and len(_zh_calls) == _zh_calls_before,
+    str(_zh_nocookie)[:120],
+)
+
+try:
+    fetch_impl._zhihu_cookie = lambda: "z_c0=test"
+    fetch_impl.requests.get = lambda *a, **k: _ZhResp({}, 403)
+    fetch_impl._ZHIHU_CACHE.clear()
+    _zh_rejected = fetch_impl._zhihu_cookie_fetch("https://www.zhihu.com/people/demo-user/answers", 3000, 5)
+finally:
+    fetch_impl._zhihu_cookie = _orig_zh_cookie
+    fetch_impl.requests.get = _orig_zh_get
+    fetch_impl._ZHIHU_CACHE.clear()
+    fetch_impl._ZHIHU_CACHE.update(_orig_zh_cache)
+check("知乎接口被拒/限流时回退原有抓取流程", _zh_rejected is None, str(_zh_rejected)[:120])
+
 # ---------------------------------------------------------------- 汇总
 passed = sum(1 for _name, ok, _detail in results if ok)
 for name, ok, detail in results:
