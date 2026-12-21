@@ -162,6 +162,43 @@ def _download_image(url: str, limit: int) -> tuple[bytes, str, str]:
     return b"", "", last_error or "下载失败"
 
 
+def _upscale_small_image(raw: bytes, mime: str, limit: int) -> tuple[bytes, str]:
+    """小图（常见于博文里的折线图/表格截图）放大后送模型，提升刻度与细线的可读性。
+
+    只放大最长边不足 900px 的静态图，输出 PNG；没有 Pillow、解码失败或体积超限时
+    原样返回，不影响任何既有抓图链路。
+    """
+    if mime not in ("image/png", "image/jpeg", "image/webp", "image/bmp"):
+        return raw, mime
+    try:
+        from io import BytesIO
+
+        from PIL import Image
+    except Exception:
+        return raw, mime
+    try:
+        with Image.open(BytesIO(raw)) as img:
+            if getattr(img, "is_animated", False):
+                return raw, mime
+            width, height = img.size
+            longest = max(width, height)
+            if longest <= 0 or longest >= 900 or width * height > 700_000:
+                return raw, mime
+            factor = int(round(1200 / longest))
+            factor = max(2, min(3, factor))
+            resized = img.convert("RGB").resize(
+                (width * factor, height * factor), Image.LANCZOS
+            )
+            buf = BytesIO()
+            resized.save(buf, format="PNG", optimize=True)
+            out = buf.getvalue()
+            if len(out) > limit:
+                return raw, mime
+            return out, "image/png"
+    except Exception:
+        return raw, mime
+
+
 def to_data_uri(ref: str, max_bytes: int | None = None) -> tuple[str, str]:
     """把图片引用转成 data URI；返回 (uri, error)。"""
     limit = int(max_bytes or _SETTINGS.get("max_bytes", 4_000_000))
@@ -189,6 +226,7 @@ def to_data_uri(ref: str, max_bytes: int | None = None) -> tuple[str, str]:
         if not mime:
             return "", "文件不是有效图片"
 
+    raw, mime = _upscale_small_image(raw, mime, limit)
     return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}", ""
 
 

@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import re
 
+from urllib.parse import parse_qsl, urlparse
+
 from core.types import ToolResult, ToolSpec
 
 from . import fetch_impl
@@ -113,13 +115,46 @@ def _format_multi(pages: list[dict], query: str = "") -> ToolResult:
     return ToolResult(ok=True, content=content, data={"pages": pages})
 
 
+_PAGING_PARAMS = (
+    "page", "p", "pn", "pageno", "page_no", "pagenum", "page_num",
+    "index", "idx", "start", "offset", "pageindex",
+)
+
+
+def _series_key(url: str) -> tuple:
+    """把翻页/同栏目页 URL 归一成可比较的骨架：数字段和分页参数视为同一系列。"""
+    parsed = urlparse((url or "").strip())
+    host = parsed.netloc.lower()
+    path = re.sub(r"\d+", "#", parsed.path)
+    query = []
+    for key, value in parse_qsl(parsed.query, keep_blank_values=True):
+        lower = key.lower()
+        query.append((lower, "#" if lower in _PAGING_PARAMS else value))
+    return host, path, tuple(query)
+
+
+def _is_page_series(urls: list[str]) -> bool:
+    """多个 URL 是否像同一系列的相邻页（翻页列表/同栏目明细）。
+
+    模型给了多个同系列地址但忘了加 all_pages 时，按逐页抓取处理，
+    避免只回第一页或整段丢失；不同域名/不同栏目的候选镜像仍走择优。
+    """
+    if len(urls) < 2:
+        return False
+    keys = {_series_key(url) for url in urls}
+    if len(keys) != 1:
+        return False
+    _, path, query = next(iter(keys))
+    return "#" in path or any(value == "#" for _, value in query)
+
+
 def _handle(args: dict, ctx) -> ToolResult:
     urls: list[str] = []
     if isinstance(args.get("urls"), list):
         urls = [u for u in args["urls"] if isinstance(u, str) and u.strip()]
     if args.get("url"):
         urls.insert(0, str(args["url"]).strip())
-    urls = list(dict.fromkeys(urls))[:5]
+    urls = list(dict.fromkeys(urls))
     if not urls:
         return ToolResult(ok=False, error="需要 url 或 urls")
 
@@ -129,10 +164,11 @@ def _handle(args: dict, ctx) -> ToolResult:
     # 长文档（PDF 财报、公告）按关键词定位，避免关键那行被挤到窗口外
     focus = str(args.get("focus") or "").strip()[:80]
     query = getattr(ctx, "query", "") or ""
-    single = len(urls) == 1
     # 明确要把多个地址都读一遍（翻页/多页列表核对）时用 all_pages；
-    # 否则多个 url 仍按「同一页的候选镜像」只回一份，避免改变既有候选试抓语义。
-    all_pages = bool(args.get("all_pages") or args.get("multi_page"))
+    # 同一系列翻页/同栏目明细地址自动按多页处理；其余多 url 仍按候选镜像择优。
+    all_pages = bool(args.get("all_pages") or args.get("multi_page")) or _is_page_series(urls)
+    urls = urls[: 8 if all_pages else 5]
+    single = len(urls) == 1
 
     if single:
         page = fetch_impl.fetch(urls[0], max_chars=max_chars, timeout=timeout, focus=focus)

@@ -1384,6 +1384,124 @@ finally:
     fetch_impl._ZHIHU_CACHE.update(_orig_zh_cache)
 check("知乎接口被拒/限流时回退原有抓取流程", _zh_rejected is None, str(_zh_rejected)[:120])
 
+# ---------------------------------------------------------------- 版面空白/日期块/多页/小图放大（离线）
+_nav_pad_html = (
+    "<html><head><title>通知</title></head><body>"
+    "<section class='header'>"
+    + " " * 30000
+    + "".join(f"<a href='/col{i}'>栏目{i}</a>" for i in range(12))
+    + "</section>"
+    "<div class='article'><p>" + "报告正文内容" * 150 + "</p></div>"
+    "</body></html>"
+)
+_pad_title, _pad_body = fetch_impl._extract_html(_nav_pad_html)
+check(
+    "空白填充的页头导航不会挤掉正文容器",
+    "报告正文内容" in _pad_body and len(_pad_body) > 600,
+    f"{len(_pad_body)} {_pad_body[:80]}",
+)
+
+_mid_dates = (
+    "发布时间：2017-06-27浏览次数：5503文章来源：计算机学院\n"
+    "报告题目：X报告人：张三时间：2017年6月30日14:30地点：某会议室"
+)
+_mid_block = fetch_impl._key_date_lines(_mid_dates)
+check(
+    "成段长句里的时间字段也能扫出来并截掉浏览量后缀",
+    "发布时间：2017-06-27" in _mid_block
+    and "时间：2017年6月30日14:30" in _mid_block
+    and "浏览次数" not in _mid_block,
+    _mid_block,
+)
+
+_long_dated = (
+    "发布时间：2024-09-01\n"
+    + "正文" * 300
+    + "\n活动时间：2024年9月10日\n"
+    + "正文" * 300
+)
+_long_dated_out = fetch_impl._prepend_blocks(_long_dated)
+check(
+    "发布时间已在开头时，深层的活动时间仍被补到结构块最前",
+    _long_dated_out.startswith("【页面日期/时间字段")
+    and "活动时间：2024年9月10日" in _long_dated_out[:260],
+    _long_dated_out[:180],
+)
+
+_s_ctx = _Ctx()
+_s_ctx.query = "统计 2024 年 8 月到 9 月的通知"
+_orig_best2 = fetch_impl.fetch_best
+_orig_many2 = fetch_impl.fetch_many
+_s_calls = {"best": 0, "many": 0}
+
+
+def _s_fake_best(urls, **k):
+    _s_calls["best"] += 1
+    return {"ok": True, "url": urls[0], "title": "候选", "chars": 500, "quality": "high", "text": "候选正文"}
+
+
+def _s_fake_many(urls, **k):
+    _s_calls["many"] += 1
+    return [
+        {"ok": True, "url": u, "title": f"第{i}页", "chars": 500, "quality": "high", "text": f"分页正文{i}"}
+        for i, u in enumerate(urls, 1)
+    ]
+
+
+try:
+    fetch_impl.fetch_best = _s_fake_best
+    fetch_impl.fetch_many = _s_fake_many
+    _s_out = web_fetch_mod2._handle(
+        {"urls": ["https://x.edu/cs/jwtz/list30.htm", "https://x.edu/cs/jwtz/list33.htm"]}, _s_ctx
+    )
+    _q_ctx = _Ctx()
+    _q_ctx.query = "统计"
+    _q_out = web_fetch_mod2._handle(
+        {"urls": ["https://x.edu/list?page=1", "https://x.edu/list?page=2"]}, _q_ctx
+    )
+finally:
+    fetch_impl.fetch_best = _orig_best2
+    fetch_impl.fetch_many = _orig_many2
+check(
+    "同栏目翻页地址不带 all_pages 也自动逐页抓取",
+    _s_calls["many"] == 2
+    and _s_calls["best"] == 0
+    and "分页正文1" in (_s_out.content or "")
+    and "分页正文2" in (_s_out.content or "")
+    and "分页正文2" in (_q_out.content or ""),
+    f"many={_s_calls['many']} best={_s_calls['best']} {(_s_out.content or '')[:120]}",
+)
+
+try:
+    from io import BytesIO as _BytesIO
+
+    from PIL import Image as _PILImage
+except Exception:
+    _PILImage = None
+if _PILImage is not None:
+    _buf = _BytesIO()
+    _PILImage.new("RGB", (200, 120), (255, 255, 255)).save(_buf, format="PNG")
+    _up_raw, _up_mime = multimodal._upscale_small_image(_buf.getvalue(), "image/png", 4_000_000)
+    with _PILImage.open(_BytesIO(_up_raw)) as _im:
+        _up_size = _im.size
+    _big_buf = _BytesIO()
+    _PILImage.new("RGB", (1000, 800), (255, 255, 255)).save(_big_buf, format="PNG")
+    _big_raw = _big_buf.getvalue()
+    _stay_raw, _stay_mime = multimodal._upscale_small_image(_big_raw, "image/png", 4_000_000)
+    _bad_raw, _bad_mime = multimodal._upscale_small_image(b"not an image", "image/png", 4_000_000)
+    check(
+        "小图自动放大后送多模态模型（大图与坏数据保持原样）",
+        _up_size[0] > 200
+        and _up_size[1] > 120
+        and _up_mime == "image/png"
+        and _stay_raw == _big_raw
+        and _stay_mime == "image/png"
+        and _bad_raw == b"not an image",
+        f"{_up_size} {_up_mime} {_stay_mime}",
+    )
+else:
+    check("小图自动放大后送多模态模型（大图与坏数据保持原样）", True, "PIL 未安装，跳过")
+
 # ---------------------------------------------------------------- 汇总
 passed = sum(1 for _name, ok, _detail in results if ok)
 for name, ok, detail in results:

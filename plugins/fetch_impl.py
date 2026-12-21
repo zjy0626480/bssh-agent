@@ -213,11 +213,22 @@ def _decode_html(raw: bytes, header_encoding: str | None) -> str:
     return raw.decode("gb18030", errors="replace")
 
 
+def _squash_len(node) -> int:
+    """去掉所有空白后的可见字数。
+
+    很多站点导航模板缩进极重（几千个换行/空格），用原始 text_content().strip()
+    计长会把只有几十个链接的导航块算成「大容器」，导致 _pick_container 挑中
+    页头菜单而不是正文，覆盖率判断也跟着失真。
+    """
+    return len("".join(node.text_content().split()))
+
+
 def _pick_container(tree):
     """按「文本量 × 非链接密度」挑最像正文的容器。
 
     直接取 body 会把导航、侧栏、评论区一起带上；这里对候选容器打分，
-    链接密度高的（导航/列表页）自然被压下去。
+    链接密度高的（导航/列表页）自然被压下去。长度与链接长度都按去空白后的
+    可见字数算，避免被缩进空白骗到。
     """
     best = None
     best_score = 0.0
@@ -225,10 +236,12 @@ def _pick_container(tree):
         if not isinstance(node.tag, str) or node.tag not in CONTAINER_TAGS:
             continue
         content = node.text_content()
-        length = len(content.strip())
+        length = len("".join(content.split()))
         if length < 200:
             continue
-        link_len = sum(len(anchor.text_content()) for anchor in node.iter("a"))
+        link_len = sum(
+            len("".join(anchor.text_content().split())) for anchor in node.iter("a")
+        )
         density = 1.0 - min(1.0, link_len / max(length, 1))
         if density < 0.15:
             continue
@@ -290,8 +303,8 @@ def _extract_html(text: str) -> tuple[str, str]:
     # _pick_container 只能挑到作者列表/侧栏小 div，正文整块丢失，随后还会误触发
     # Firecrawl 兜底（白花额度且返回大量噪声）。挑到的容器覆盖全文不足 35% 时退回 body。
     if body is not None and bodies:
-        picked_len = len(body.text_content().strip())
-        root_len = len(root.text_content().strip())
+        picked_len = _squash_len(body)
+        root_len = _squash_len(root)
         if root_len and picked_len < root_len * 0.35:
             body = root
     if body is None:
@@ -755,26 +768,46 @@ _DATE_LABEL_RE = re.compile(
     r"(发布(?:时间|日期)|更新(?:时间|日期)|报告时间|活动时间|讲座时间|举行时间|"
     r"会议时间|培训时间|时间|日期)\s*[：:]\s*([^\n]{0,90})"
 )
-_DATE_VALUE_RE = re.compile(r"(?:19|20)\d{2}\s*[-年/. ]\s*\d{1,2}\s*[-月/. ]\s*\d{1,2}\s*日?")
+_DATE_VALUE_RE = re.compile(
+    r"(?:19|20)\d{2}\s*[-年/. ]\s*\d{1,2}\s*[-月/. ]\s*\d{1,2}\s*[日号]?"
+    r"|\d{1,2}\s*月\s*\d{1,2}\s*[日号]"
+)
+_DATE_VALUE_STOP_RE = re.compile(r"(?:浏览|点击|阅读|来源|文章来源|作者|编辑|责任编辑|发布者|分享|打印)")
 
 
 def _key_date_lines(text: str) -> str:
-    """把页面里「标签：日期」的行提到正文最前面，区分发布日/活动日等角色。"""
+    """把页面里「标签：日期」的字段提到正文最前面，区分发布日/活动日等角色。
+
+    通知/活动页的正文常被压成一行（「报告人：张三时间：2017年6月30日14:30地点：…」），
+    发布时间则在另一行页头；按行首匹配会漏掉正文里真正举行的时间，所以逐处扫描
+    「标签：值」并截取该片段。
+    """
     lines: list[str] = []
     seen: set[str] = set()
     for line in (text or "").split("\n"):
-        flat = line.strip().lstrip("#>*- ").strip()
-        if len(flat) > 160:
+        flat = " ".join(line.split())
+        if not flat:
             continue
-        match = _DATE_LABEL_RE.search(flat)
-        if not match or not _DATE_VALUE_RE.search(flat):
-            continue
-        snippet = " ".join(flat.split())[:110]
-        if snippet in seen or snippet in lines:
-            continue
-        seen.add(snippet)
-        lines.append(snippet)
-        if len(lines) >= 6:
+        for match in _DATE_LABEL_RE.finditer(flat):
+            label = match.group(1)
+            value = match.group(2).strip()
+            if not _DATE_VALUE_RE.search(value):
+                continue
+            stop = _DATE_VALUE_STOP_RE.search(value)
+            if stop:
+                value = value[: stop.start()]
+            value = value.strip(" ，,；;。")
+            if not value:
+                continue
+            snippet = f"{label}：{value[:56]}".rstrip(" ，,；;")
+            key = snippet[:40]
+            if key in seen:
+                continue
+            seen.add(key)
+            lines.append(snippet)
+            if len(lines) >= 8:
+                break
+        if len(lines) >= 8:
             break
     if not lines:
         return ""
@@ -945,9 +978,10 @@ def _prepend_blocks(text: str) -> str:
     """在 focus 截取后的正文前补上结构化字段块（日期字段 / 主页资料 / 视频排序）。"""
     date_block = _key_date_lines(text)
     if date_block:
-        first_field = date_block.split("\n", 1)[1].split("\n", 1)[0] if "\n" in date_block else ""
-        position = text.find(first_field[:40]) if first_field else -1
-        if position < 0 or position > 600:
+        # 只要还有某条日期字段没出现在正文最前面，就把整块补到开头（避免只有
+        # 页头的「发布时间」在开头、而正文里的「活动/报告时间」被埋在长文里时被跳过）
+        rows = [row for row in date_block.split("\n")[1:] if row]
+        if any(row[:40] not in text[:600] for row in rows):
             text = date_block + "\n" + text
     social_block = _social_profile_block(text)
     if social_block:
