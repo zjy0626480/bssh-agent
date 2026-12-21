@@ -574,8 +574,10 @@ class _FakeHtmlResponse:
 _orig_get = fetch_impl.requests.get
 _orig_post = fetch_impl.requests.post
 _orig_fc = fetch_impl._firecrawl_scrape
+_orig_tv = fetch_impl._tavily_extract
 try:
     fetch_impl._firecrawl_scrape = lambda *a, **k: None
+    fetch_impl._tavily_extract = lambda *a, **k: None
     fetch_impl._HOST_FAILS.clear()
     fetch_impl.requests.get = lambda *a, **k: _FakeHtmlResponse(
         LIST_HTML, "https://www2.example.edu.cn/cs/22291/list10.htm"
@@ -650,9 +652,174 @@ finally:
     fetch_impl.requests.get = _orig_get
     fetch_impl.requests.post = _orig_post
     fetch_impl._firecrawl_scrape = _orig_fc
+    fetch_impl._tavily_extract = _orig_tv
     fetch_impl._HOST_FAILS.clear()
     fetch_impl._FC_SCRAPE_CACHE.clear()
     fetch_impl._FC_SCRAPE_STATE.update({"dead_until": 0.0, "reason": "", "key": ""})
+    fetch_impl._TV_EXTRACT_CACHE.clear()
+    fetch_impl._TV_EXTRACT_STATE.update({"dead_until": 0.0, "reason": "", "key": ""})
+
+# ---- Tavily Extract 渲染兜底：Firecrawl 额度用尽/失败时的替代通道
+class _FakeTavilyResp:
+    def __init__(self, status_code: int = 200, payload: dict | None = None):
+        self.status_code = status_code
+        self._payload = payload if payload is not None else {}
+        self.content = b"{}"
+
+    def json(self):
+        return self._payload
+
+
+_import_os = __import__("os")
+_orig_fc_tv = fetch_impl._firecrawl_scrape
+_orig_tv_tv = fetch_impl._tavily_extract
+_orig_tv_key = fetch_impl._tavily_extract_key
+_orig_post_tv = fetch_impl.requests.post
+_orig_get_tv = fetch_impl.requests.get
+_saved_tavily_env = _import_os.environ.get("TAVILY_API_KEY")
+_saved_tv_depth = _import_os.environ.get("TAVILY_EXTRACT_DEPTH")
+try:
+    _import_os.environ["TAVILY_EXTRACT_DEPTH"] = "basic"
+    fetch_impl._tavily_extract_key = lambda: "tvly-test"
+    fetch_impl._TV_EXTRACT_CACHE.clear()
+    fetch_impl._TV_EXTRACT_STATE.update({"dead_until": 0.0, "reason": "", "key": ""})
+
+    _tv_calls = {"post": 0, "url": "", "body": None, "headers": None}
+
+    def _fake_tv_post(url, json=None, headers=None, timeout=None):
+        _tv_calls["post"] += 1
+        _tv_calls["url"] = url
+        _tv_calls["body"] = json
+        _tv_calls["headers"] = headers
+        return _FakeTavilyResp(
+            200,
+            {
+                "results": [
+                    {
+                        "url": "https://www.douyin.com/user/demo2",
+                        "title": "某抖音主页",
+                        "raw_content": "# 主页\n\n![](get_app.png)\n\n抖音号：mizijun0405\nIP属地：四川\n"
+                        + "作品正文" * 80,
+                    }
+                ],
+                "failed_results": [],
+            },
+        )
+
+    fetch_impl.requests.post = _fake_tv_post
+    _tv_page = fetch_impl._tavily_extract("https://www.douyin.com/user/demo2", timeout=6)
+    check(
+        "Tavily Extract 解析 raw_content 为正文并清掉图片噪声",
+        _tv_page is not None and _tv_page.get("via") == "tavily-extract"
+        and "抖音号：mizijun0405" in _tv_page["text"]
+        and "![](get_app.png)" not in _tv_page["text"]
+        and _tv_page.get("title") == "某抖音主页",
+        str(_tv_page)[:220],
+    )
+    check(
+        "Tavily Extract 默认 basic 档且带 Bearer 认证",
+        _tv_calls["url"] == fetch_impl.TAVILY_EXTRACT_URL
+        and _tv_calls["body"].get("urls") == ["https://www.douyin.com/user/demo2"]
+        and _tv_calls["body"].get("extract_depth") == "basic"
+        and _tv_calls["headers"].get("Authorization") == "Bearer tvly-test",
+        str(_tv_calls["body"])[:160],
+    )
+
+    # _render_scrape：Firecrawl 成功就不碰 Tavily；Firecrawl 失败才换 Tavily
+    fetch_impl._firecrawl_scrape = lambda *a, **k: {"ok": True, "text": "fc", "via": "firecrawl"}
+    _before = _tv_calls["post"]
+    _order_a = fetch_impl._render_scrape("https://a.example/page", timeout=5)
+    _after_a = _tv_calls["post"]
+    fetch_impl._firecrawl_scrape = lambda *a, **k: None
+    _order_b = fetch_impl._render_scrape("https://www.douyin.com/user/demo2", timeout=5)
+    check(
+        "渲染通道优先 Firecrawl，失败才降级到 Tavily Extract",
+        _order_a.get("via") == "firecrawl"
+        and _after_a == _before
+        and _order_b is not None
+        and _order_b.get("via") == "tavily-extract",
+        f"a={_order_a and _order_a.get('via')} b={_order_b and _order_b.get('via')} posts={_before}->{_after_a}->{_tv_calls['post']}",
+    )
+
+    # 432 额度/套餐上限：熔断后不再重复请求
+    fetch_impl._TV_EXTRACT_CACHE.clear()
+    fetch_impl._TV_EXTRACT_STATE.update({"dead_until": 0.0, "reason": "", "key": ""})
+    fetch_impl.requests.post = lambda *a, **k: _FakeTavilyResp(
+        432, {"detail": {"error": "This request exceeds your plan's set usage limit."}}
+    )
+    _gate_calls = {"n": 0}
+
+    def _count_post(*a, **k):
+        _gate_calls["n"] += 1
+        return _FakeTavilyResp(
+            432, {"detail": {"error": "This request exceeds your plan's set usage limit."}}
+        )
+
+    fetch_impl.requests.post = _count_post
+    _g1 = fetch_impl._tavily_extract("https://g.example/1", timeout=5)
+    _g2 = fetch_impl._tavily_extract("https://g.example/2", timeout=5)
+    check(
+        "Tavily Extract 432 触发熔断且只请求一次",
+        _g1 is None and _g2 is None and _gate_calls["n"] == 1
+        and fetch_impl._TV_EXTRACT_STATE["dead_until"] > __import__("time").time(),
+        f"calls={_gate_calls['n']} state={fetch_impl._TV_EXTRACT_STATE}",
+    )
+
+    # 无 key 时不发起请求
+    fetch_impl._TV_EXTRACT_STATE.update({"dead_until": 0.0, "reason": "", "key": ""})
+    fetch_impl._tavily_extract_key = lambda: ""
+    _no_key_calls = {"n": 0}
+    fetch_impl.requests.post = lambda *a, **k: (_no_key_calls.__setitem__("n", _no_key_calls["n"] + 1), _FakeTavilyResp())[1]
+    check(
+        "未配置 TAVILY_API_KEY 时 Extract 降级直接跳过",
+        fetch_impl._tavily_extract("https://g.example/3", timeout=5) is None and _no_key_calls["n"] == 0,
+        str(_no_key_calls),
+    )
+
+    # 端到端：403/429 场景 Firecrawl 不可用时 fetch() 走 Tavily Extract
+    import requests as _rq2  # noqa: E402
+
+    fetch_impl._tavily_extract_key = lambda: "tvly-test"
+    fetch_impl._TV_EXTRACT_CACHE.clear()
+    fetch_impl._TV_EXTRACT_STATE.update({"dead_until": 0.0, "reason": "", "key": ""})
+    fetch_impl._PROXY_STATE["fails"] = 0
+    fetch_impl._firecrawl_scrape = lambda *a, **k: None
+    fetch_impl.requests.post = _fake_tv_post
+    fetch_impl._HOST_FAILS.clear()
+
+    def _raise_http2(*a, **k):
+        resp = _rq2.Response()
+        resp.status_code = 429
+        raise _rq2.HTTPError("429 Client Error: Too Many Requests", response=resp)
+
+    fetch_impl.requests.get = _raise_http2
+    _e2e = fetch_impl.fetch("https://www.douyin.com/user/demo2", max_chars=3000, timeout=6)
+    check(
+        "fetch 反爬失败且 Firecrawl 不可用时降级 Tavily Extract",
+        _e2e.get("ok") and _e2e.get("via") == "tavily-extract"
+        and "抖音号：mizijun0405" in _e2e.get("text", ""),
+        str(_e2e)[:200],
+    )
+finally:
+    fetch_impl.requests.post = _orig_post_tv
+    fetch_impl.requests.get = _orig_get_tv
+    fetch_impl._firecrawl_scrape = _orig_fc_tv
+    fetch_impl._tavily_extract = _orig_tv_tv
+    fetch_impl._tavily_extract_key = _orig_tv_key
+    fetch_impl._HOST_FAILS.clear()
+    fetch_impl._FC_SCRAPE_CACHE.clear()
+    fetch_impl._FC_SCRAPE_STATE.update({"dead_until": 0.0, "reason": "", "key": ""})
+    fetch_impl._TV_EXTRACT_CACHE.clear()
+    fetch_impl._TV_EXTRACT_STATE.update({"dead_until": 0.0, "reason": "", "key": ""})
+    fetch_impl._PROXY_STATE["fails"] = 0
+    if _saved_tavily_env is None:
+        _import_os.environ.pop("TAVILY_API_KEY", None)
+    else:
+        _import_os.environ["TAVILY_API_KEY"] = _saved_tavily_env
+    if _saved_tv_depth is None:
+        _import_os.environ.pop("TAVILY_EXTRACT_DEPTH", None)
+    else:
+        _import_os.environ["TAVILY_EXTRACT_DEPTH"] = _saved_tv_depth
 
 check(
     "图床防盗链按域名补 Referer",

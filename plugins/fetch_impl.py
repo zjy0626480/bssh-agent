@@ -1133,15 +1133,16 @@ FC_SCRAPE_TTL = 300.0
 FC_SCRAPE_DEAD_CODES = (401, 402, 403, 429, 432, 433)
 
 
-def _firecrawl_key() -> str:
-    key = (os.environ.get("FIRECRAWL_API_KEY") or "").strip()
+def _env_api_key(name: str) -> str:
+    """从环境变量 / 项目 .env 读第三方抓取服务的 key（没有则返回空串）。"""
+    key = (os.environ.get(name) or "").strip()
     if key:
         return key
     try:
         from core.config import load_env_file
 
         load_env_file()
-        key = (os.environ.get("FIRECRAWL_API_KEY") or "").strip()
+        key = (os.environ.get(name) or "").strip()
         if key:
             return key
     except Exception:
@@ -1151,11 +1152,15 @@ def _firecrawl_key() -> str:
     try:
         for raw in env_file.read_text(encoding="utf-8").splitlines():
             line = raw.strip()
-            if line.startswith("FIRECRAWL_API_KEY="):
+            if line.startswith(name + "="):
                 return line.split("=", 1)[1].strip().strip('"').strip("'")
     except OSError:
         pass
     return ""
+
+
+def _firecrawl_key() -> str:
+    return _env_api_key("FIRECRAWL_API_KEY")
 
 
 def _note_fc_scrape_dead(status: int, message: str = "") -> None:
@@ -1233,6 +1238,117 @@ def _firecrawl_scrape(url: str, timeout: float = 8.0) -> dict | None:
     }
     _FC_SCRAPE_CACHE[url] = (time.time(), page)
     return dict(page)
+
+
+# ---------------------------------------------------------------- Tavily Extract 渲染降级
+# Firecrawl 额度用尽/未配置/被拒时，换 Tavily 的 Extract 接口兜底渲染（同一个
+# TAVILY_API_KEY 也用于搜索，但两者计费桶独立：实测搜索 432 时 extract 仍 200）。
+# 默认 basic 档（更省额度）；需要更强渲染可设环境变量 TAVILY_EXTRACT_DEPTH=advanced。
+# 同样只在快失败场景触发并带熔断 + 短缓存，不给正常页面增加消耗。
+TAVILY_EXTRACT_URL = "https://api.tavily.com/extract"
+_TV_EXTRACT_STATE = {"dead_until": 0.0, "reason": "", "key": ""}
+_TV_EXTRACT_CACHE: dict[str, tuple[float, dict | None]] = {}
+TV_EXTRACT_TTL = 300.0
+TV_EXTRACT_DEAD_CODES = (401, 402, 403, 429, 432, 433)
+
+
+def _tavily_extract_key() -> str:
+    return _env_api_key("TAVILY_API_KEY")
+
+
+def _note_tv_extract_dead(status: int, message: str = "") -> None:
+    if status in TV_EXTRACT_DEAD_CODES:
+        _TV_EXTRACT_STATE["dead_until"] = time.time() + 1800
+        _TV_EXTRACT_STATE["reason"] = (message or f"HTTP {status}")[:60]
+
+
+def _tavily_extract(url: str, timeout: float = 8.0) -> dict | None:
+    """用 Tavily Extract 抓取页面正文（markdown/纯文本），失败返回 None 不影响主链路。"""
+    key = _tavily_extract_key()
+    if not key:
+        return None
+    if _TV_EXTRACT_STATE["key"] and _TV_EXTRACT_STATE["key"] != key:
+        _TV_EXTRACT_STATE.update({"dead_until": 0.0, "reason": ""})
+    _TV_EXTRACT_STATE["key"] = key
+    if _TV_EXTRACT_STATE["dead_until"] > time.time():
+        return None
+    cached = _TV_EXTRACT_CACHE.get(url)
+    if cached and time.time() - cached[0] < TV_EXTRACT_TTL:
+        return dict(cached[1]) if cached[1] else None
+    depth = (os.environ.get("TAVILY_EXTRACT_DEPTH") or "basic").strip() or "basic"
+    payload = {
+        "urls": [url],
+        "extract_depth": depth,
+        "include_images": False,
+    }
+    try:
+        response = requests.post(
+            TAVILY_EXTRACT_URL,
+            json=payload,
+            headers={"Authorization": f"Bearer {key}", "Content-Type": "application/json"},
+            timeout=(5.0, max(5.0, min(float(timeout), 20.0))),
+        )
+        status = int(response.status_code)
+        try:
+            body = response.json() if response.content else {}
+        except ValueError:
+            body = {}
+        if status >= 400:
+            message = ""
+            if isinstance(body, dict):
+                detail = body.get("detail")
+                if isinstance(detail, dict):
+                    message = str(detail.get("error") or "")
+                elif detail:
+                    message = str(detail)
+                message = message or str(body.get("error") or "")
+            _note_tv_extract_dead(status, message)
+            _TV_EXTRACT_CACHE[url] = (time.time(), None)
+            return None
+    except Exception:
+        return None
+    results = body.get("results") if isinstance(body, dict) else None
+    if not isinstance(results, list) or not results:
+        _TV_EXTRACT_CACHE[url] = (time.time(), None)
+        return None
+    row = next(
+        (item for item in results if isinstance(item, dict) and (item.get("raw_content") or "").strip()),
+        None,
+    )
+    if row is None:
+        _TV_EXTRACT_CACHE[url] = (time.time(), None)
+        return None
+    markdown = (row.get("raw_content") or "").strip()
+    if len(markdown) < 120:
+        _TV_EXTRACT_CACHE[url] = (time.time(), None)
+        return None
+    text = _clean_lines(_collapse(markdown))
+    if len(text) < 60:
+        _TV_EXTRACT_CACHE[url] = (time.time(), None)
+        return None
+    page = {
+        "ok": True,
+        "url": url,
+        "status": 200,
+        "content_type": "text/markdown",
+        "title": str(row.get("title") or "").strip(),
+        "chars": len(text),
+        "paragraphs": text.count("\n") + 1,
+        "quality": _quality(len(text), text.count("\n") + 1),
+        "truncated": False,
+        "text": text,
+        "via": "tavily-extract",
+    }
+    _TV_EXTRACT_CACHE[url] = (time.time(), page)
+    return dict(page)
+
+
+def _render_scrape(url: str, timeout: float = 8.0) -> dict | None:
+    """渲染抓取通道：先 Firecrawl，额度用尽/失败再换 Tavily Extract。"""
+    page = _firecrawl_scrape(url, timeout=timeout)
+    if page is not None:
+        return page
+    return _tavily_extract(url, timeout=timeout)
 
 
 # ---------------------------------------------------------------- 站点适配表
@@ -1741,8 +1857,8 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
                 proxied["text"] = raw_text[:max_chars]
                 proxied["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
                 return proxied
-            # 反爬 403/429/429 限流/超时：再用 Firecrawl 渲染抓一次（1 credit，带熔断）
-            scraped = _firecrawl_scrape(url, timeout=min(8.0, max(4.0, timeout * 0.6)))
+            # 反爬 403/429 限流/超时：再用渲染通道抓一次（Firecrawl，额度没了换 Tavily Extract，带熔断）
+            scraped = _render_scrape(url, timeout=min(8.0, max(4.0, timeout * 0.6)))
             if scraped is not None:
                 _HOST_FAILS.pop(host, None)
                 scraped_text = scraped["text"]
@@ -1880,13 +1996,13 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
                         via = "json"
                 except Exception:
                     pass
-        # 仍是空壳（抖音/微博/SPA 等）：用 Firecrawl 渲染抓一次
+        # 仍是空壳（抖音/微博/SPA 等）：走渲染通道抓一次（Firecrawl → Tavily Extract）
         if len(text) < 600:
-            scraped = _firecrawl_scrape(url, timeout=min(8.0, max(4.0, timeout * 0.6)))
+            scraped = _render_scrape(url, timeout=min(8.0, max(4.0, timeout * 0.6)))
             if scraped and len(scraped.get("text") or "") > len(text):
                 text = scraped["text"]
                 title = scraped.get("title") or title
-                via = "firecrawl"
+                via = scraped.get("via") or "firecrawl"
 
     # 长文/大 CSV 的 focus 定位：之前只在代理/渲染兜底分支生效，正常抓到的
     # 116 万字 CSV 用 focus 仍只返回开头。这里统一在截断前按关键词收窄。
