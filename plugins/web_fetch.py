@@ -84,8 +84,25 @@ def _format_multi(pages: list[dict], query: str = "") -> ToolResult:
     # 每页正文上限按成功页数均分总预算，页数多时不至于把某一页整段挤掉
     per_limit = min(CONTENT_LIMIT, max(1600, 9000 // len(ok_pages)))
     blocks: list[str] = []
+    wants_visual = _wants_image(query) or _wants_list(query)
     for index, page in enumerate(ok_pages, 1):
         body = (page.get("text") or "")[:per_limit]
+        # 多页结果同样要回传页面链到的原始文件与正文配图：
+        # 单页分支有这两段提示，多页分支若丢掉，模型既看不到图也没法顺着 PDF 继续查。
+        links = page.get("doc_links") or []
+        if links:
+            rows = "\n".join(
+                f"{number}. {item.get('text') or ''} → {item.get('url')}"
+                for number, item in enumerate(links[:3], 1)
+            )
+            body = f"{body}\n\n本页链到的原始文件：\n{rows}"
+        images = page.get("page_images") or []
+        if images:
+            rows = "\n".join(
+                f"{number}. {item.get('alt') or '正文配图'} → {item.get('url')}"
+                for number, item in enumerate(images[: 6 if wants_visual else 3], 1)
+            )
+            body = f"{body}\n\n本页正文图片：\n{rows}"
         blocks.append(
             f"===== 第 {index} 份 / 共传入 {len(pages)} 个地址 · "
             f"{page.get('title') or '(无标题)'} · {page.get('chars')} 字 · {page.get('quality')}\n"

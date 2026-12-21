@@ -26,7 +26,7 @@ import tempfile
 import time
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from pathlib import Path
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import parse_qs, quote, urljoin, urlparse
 
 import requests
 from lxml import html as LH
@@ -1870,6 +1870,17 @@ _WEIBO_STATUS_PATTERNS = (
 _WEIBO_STATUS_CACHE: dict[str, tuple[float, dict]] = {}
 
 
+def _weibo_page_view(page: dict, max_chars: int) -> dict:
+    """按本次调用的 max_chars 返回副本，不动缓存里的完整正文（chars 随之更新）。"""
+    view = dict(page)
+    full_text = str(page.get("text") or "")
+    view["text"] = full_text[:max_chars]
+    view["chars"] = len(view["text"])
+    view["paragraphs"] = view["text"].count("\n") + 1
+    view["quality"] = _quality(view["chars"], view["paragraphs"])
+    return view
+
+
 def _weibo_status_fetch(
     url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = ""
 ) -> dict | None:
@@ -1891,12 +1902,17 @@ def _weibo_status_fetch(
             mid = found.group(1)
             break
     if not mid:
+        # 也接受接口式地址（/statuses/show?id=…、/detail?mid=…）
+        for param in ("id", "mid"):
+            value = (parse_qs(parsed.query or "").get(param) or [""])[0].strip()
+            if re.fullmatch(r"[A-Za-z0-9]{5,}", value):
+                mid = value
+                break
+    if not mid:
         return None
     cached = _WEIBO_STATUS_CACHE.get(mid)
     if cached and time.time() - cached[0] < 300:
-        page = dict(cached[1])
-        page["text"] = page["text"][:max_chars]
-        return page
+        return _weibo_page_view(cached[1], max_chars)
     try:
         response = requests.get(
             f"https://m.weibo.cn/statuses/show?id={mid}",
@@ -1949,12 +1965,14 @@ def _weibo_status_fetch(
         "paragraphs": paragraphs,
         "quality": _quality(len(text), paragraphs),
         "truncated": False,
-        "text": text[:max_chars],
+        "text": text,
         "page_images": images,
         "via": "weibo-status",
     }
+    if len(_WEIBO_STATUS_CACHE) > 200:
+        _WEIBO_STATUS_CACHE.clear()
     _WEIBO_STATUS_CACHE[mid] = (time.time(), page)
-    return dict(page)
+    return _weibo_page_view(page, max_chars)
 
 
 def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "") -> dict:
@@ -2025,6 +2043,12 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
             response = _get(ua)
             break
         except requests.RequestException as exc:
+            failed_response = getattr(exc, "response", None)
+            if failed_response is not None and hasattr(failed_response, "close"):
+                try:
+                    failed_response.close()
+                except Exception:
+                    pass
             status = getattr(getattr(exc, "response", None), "status_code", 0) or 0
             error_text = f"{type(exc).__name__}: {exc}"
             # 连接层失败（DNS 解析不了、端口不通）在本机是持续性的，一次就够判定

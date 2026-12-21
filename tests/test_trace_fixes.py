@@ -13,6 +13,7 @@
 
 from __future__ import annotations
 
+import json
 import sys
 import types
 from pathlib import Path
@@ -96,6 +97,32 @@ _m_search = agent_mod.compose_material([_seed, _search])
 check("有检索结果时预检索提示不进汇总", "Yuki Yuki" not in _m_search and "小乙" in _m_search, _m_search[:80])
 _m_only = agent_mod.compose_material([_seed])
 check("只有预检索时仍作为兜底材料保留", "Yuki Yuki" in _m_only, _m_only[:80])
+
+# 校验材料用完整证据：长材料里靠后的学校名/数字不能被 9000 字窗口截掉而误删
+_long_page = (
+    "[web_fetch {\"url\": \"https://example.edu/a\"}]\n"
+    + ("填充材料 " * 4000)
+    + "\n证据：作者就读于南京邮电大学，共 120 条"
+)
+_ev_long = [_seed, _long_page]
+_check_material = agent_mod._verify_material(_ev_long)
+check(
+    "_verify_material 保留 9000 字窗口外的证据且不带预检索",
+    "南京邮电大学" in _check_material and "Yuki Yuki" not in _check_material,
+    str(len(_check_material)),
+)
+check(
+    "compose_material 汇总窗口确实会截掉后半段",
+    "南京邮电大学" not in agent_mod.compose_material(_ev_long),
+)
+_checked_text, _checked_issues = agent_mod.ground.check(
+    "张三；南京邮电大学；共 120 条", _check_material, "谁毕业于哪所学校，共多少条？"
+)
+check(
+    "窗口外的学校名/数字不被误判未出现",
+    "南京邮电大学" in _checked_text and "120" in _checked_text and not _checked_issues,
+    f"{_checked_text} | {_checked_issues}",
+)
 
 
 # ---------------------------------------------------------------- 3. markdown 配图回收
@@ -187,6 +214,115 @@ try:
         "微博状态接口地址正确",
         _weibo_calls == ["https://m.weibo.cn/statuses/show?id=5371368045548039"],
         str(_weibo_calls),
+    )
+    # 接口式地址（?id=…）也能解析，且缓存按本次 max_chars 返回、不污染完整正文
+    _w_small = fetch_impl.fetch("https://m.weibo.cn/statuses/show?id=5371368045548039", max_chars=500)
+    _w_full = fetch_impl.fetch("https://m.weibo.cn/statuses/show?id=5371368045548039", max_chars=2000)
+    _w_view = fetch_impl._weibo_page_view(_w_full, 12)
+    check(
+        "微博 ?id= 地址命中缓存且视图按 max_chars 截断",
+        _w_small.get("via") == "weibo-status"
+        and _w_view.get("chars") == 12
+        and "小甲" in _w_full.get("text", "")
+        and len(_weibo_calls) == 1,
+        f"{_w_small.get('via')} {_w_view.get('chars')} {len(_weibo_calls)}",
+    )
+
+    # ---- 5. 多页抓取结果保留配图与原始文件链接
+    from plugins import web_fetch as web_fetch_mod
+
+    _multi = web_fetch_mod._format_multi(
+        [
+            {
+                "ok": True,
+                "url": "https://example.edu/list.htm",
+                "title": "通知列表第1页",
+                "chars": 220,
+                "quality": "high",
+                "text": "2024-08-01 关于XX的通知\n" * 12,
+                "page_images": [{"url": "https://img.example/rank.jpg", "alt": "榜单"}],
+                "doc_links": [{"text": "原始通知", "url": "https://example.edu/a.pdf"}],
+            }
+        ],
+        query="2024-08-01 至 2024-09-30 发布了多少条通知",
+    )
+    _multi_text = _multi.content or ""
+    check(
+        "多页结果回传本页正文图片与原始文件链接",
+        _multi.ok
+        and "https://img.example/rank.jpg" in _multi_text
+        and "https://example.edu/a.pdf" in _multi_text,
+        _multi_text[-200:],
+    )
+
+    # ---- 5b. Agent.ask：all_pages 结果的 page_images 也能进页内图片兜底
+    class _FakeRegistryPages:
+        def schemas(self):
+            return [{"type": "function", "function": {"name": "web_fetch"}}]
+
+        def names(self):
+            return ["web_fetch"]
+
+        def run_hook(self, name, payload):
+            return payload
+
+        def call(self, name, args, context):
+            return ToolResult(
+                ok=True,
+                content="第1页：2026年11月粉丝互动榜 第一名 小甲",
+                data={
+                    "pages": [
+                        {
+                            "ok": True,
+                            "page_images": [
+                                {"url": "https://wx1.sinaimg.cn/mw2000/abc.jpg", "alt": "榜单"}
+                            ],
+                        }
+                    ]
+                },
+                elapsed_ms=5,
+            )
+
+    _pages_chat_calls: list[bool] = []
+
+    def _fake_chat_pages(config, messages, tools=None, model=None, **kwargs):
+        _pages_chat_calls.append(bool(tools))
+        if tools and sum(1 for flag in _pages_chat_calls if flag) == 1:
+            return agent_mod.llm.Reply(
+                ok=True,
+                text="抓取多页列表",
+                model="fake",
+                tool_calls=[
+                    {
+                        "id": "c9",
+                        "type": "function",
+                        "function": {
+                            "name": "web_fetch",
+                            "arguments": json.dumps(
+                                {"urls": ["https://example.edu/p1", "https://example.edu/p2"], "all_pages": True}
+                            ),
+                        },
+                    }
+                ],
+            )
+        if tools:
+            return agent_mod.llm.Reply(ok=True, text="榜单第一是小甲", model="fake")
+        return agent_mod.llm.Reply(ok=True, text="小甲", model="fake")
+
+    agent_mod.llm.chat = _fake_chat_pages
+    try:
+        _inst_pages = agent_mod.Agent(
+            {"agent": {"max_rounds": 2, "max_tool_calls": 5}, "llm": {"max_tokens": 1200}},
+            _FakeRegistryPages(),
+        )
+        _res_pages = _inst_pages.ask("2026年11月粉丝互动榜第一名是谁？", deadline_s=120)
+    finally:
+        agent_mod.llm.chat = _orig_chat
+
+    check(
+        "all_pages 抓取到的页内配图进入兜底池",
+        int(((_res_pages.get("trace") or {}).get("counters") or {}).get("forced_page_image") or 0) == 1,
+        str(((_res_pages.get("trace") or {}).get("counters") or {})),
     )
 
     # ---- 5. fetch 多 UA 重试：403 依次试桌面 → 移动 → 通用抓取 UA

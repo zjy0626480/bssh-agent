@@ -98,7 +98,7 @@ DEFAULT_SYSTEM = """你是一个联网检索助手，可以调用工具查资料
     抓取结果开头会汇总「个人主页公开资料字段」（账号、IP属地、简介等），主页字段以该结构化块为准。
     题干问「主页公开标注/主页显示/主页公开的」某项时，只认该主页结构化字段：字段里没有就写「未公开」，
     不要拿百科、报道、其他平台资料补成具体值；题干只问此人某项（未限定主页）而主页缺该项时，
-    再用「姓名 + 该字段词」检索百科、访谈、报道等公开资料交叉核对，并注明取值来源；所有来源都没有时写未公开。
+    再用「姓名 + 该字段词」检索百科、访谈、报道等公开资料交叉核对；所有来源都没有时写未公开。
     预检索提示只是检索线索不是证据：答案里的专名、昵称、编号必须来自本轮工具抓到的材料，
     不得照抄只在预检索提示里出现、与材料无关的候选。
 12. 题干用「」或引号括起的名字是整体专名（博主名/账号名/作品名），检索时整体使用，
@@ -237,6 +237,36 @@ def compose_material(evidence: list[str], limit: int = 9000) -> str:
         if budget <= 200:
             break
     return "\n\n".join(pieces)
+
+
+def _verify_material(evidence: list[str], limit: int = 60000) -> str:
+    """溯源/数字校验用的材料：用完整证据而非 9000 字汇总窗口。
+
+    汇总阶段为了控制 token 只喂最近几页（compose_material 截到 9000 字），
+    但前面页里已经抓到的学校名、编号、金额如果落在窗口外，会被 ground.check
+    误判成「材料未出现」而删掉，或触发数字核对重写。校验只做子串/数字比对，
+    不调模型，多喂几万字没有额外成本，所以这里直接拼完整证据（与汇总同规则：
+    有真实正文/检索结果时不再把预检索提示当证据）。
+    """
+    if not evidence:
+        return ""
+    pages_or_searches = [
+        item
+        for item in evidence
+        if isinstance(item, str)
+        and item
+        and (
+            item.startswith(("[web_fetch", "[补充页面", "[补充文件", "[强制检索", "[hk_disclosure"))
+            or item.startswith(("[web_search", "[补充检索"))
+        )
+    ]
+    if pages_or_searches:
+        items = pages_or_searches
+    else:
+        items = [
+            item for item in evidence if isinstance(item, str) and item.startswith("[预检索")
+        ]
+    return "\n\n".join(items)[:limit]
 
 
 def _fallback_from_evidence(query: str, evidence: list[str]) -> str:
@@ -990,11 +1020,20 @@ class Agent:
                 if name == "attach_image":
                     called_image_tool = True
                 if name == "web_fetch" and result.ok:
-                    page_data = ((getattr(result, "data", None) or {}).get("page") or {})
-                    for image in page_data.get("page_images") or []:
-                        url = image.get("url") if isinstance(image, dict) else image
-                        if isinstance(url, str) and url and url not in page_image_urls:
-                            page_image_urls.append(url)
+                    payload_data = getattr(result, "data", None) or {}
+                    pages_seen: list[dict] = []
+                    if isinstance(payload_data.get("page"), dict):
+                        pages_seen.append(payload_data["page"])
+                    # 多页分别抓取（all_pages / 同系列翻页）时页面在 data.pages 里，
+                    # 每页的正文配图同样要进兜底池，不能只看单页的 data.page。
+                    for extra_page in payload_data.get("pages") or []:
+                        if isinstance(extra_page, dict):
+                            pages_seen.append(extra_page)
+                    for page_data in pages_seen:
+                        for image in page_data.get("page_images") or []:
+                            url = image.get("url") if isinstance(image, dict) else image
+                            if isinstance(url, str) and url and url not in page_image_urls:
+                                page_image_urls.append(url)
                 summary, found = tool_summary(name, result)
                 if result.ok:
                     sources.extend(found)
@@ -1154,7 +1193,7 @@ class Agent:
         # 溯源校验：把材料里查不到的学校名/学历层次剔掉，避免一句臆造毁掉整题
         issues: list[str] = []
         if final_text and evidence:
-            final_text, issues = ground.check(final_text, compose_material(evidence), query)
+            final_text, issues = ground.check(final_text, _verify_material(evidence), query)
             if issues:
                 trace.counters["ground_issues"] = len(issues)
                 bus.emit("verify", "warn", "；".join(issues[:2]))
@@ -1175,7 +1214,7 @@ class Agent:
                             query, evidence, own_answer, context.images, remain, extra=synth_notes
                         )
                         if retry:
-                            retry, _ = ground.check(retry, compose_material(evidence), query)
+                            retry, _ = ground.check(retry, _verify_material(evidence), query)
                             if retry:
                                 final_text = retry
                                 trace.counters["ground_retry"] = 1
@@ -1183,7 +1222,7 @@ class Agent:
         # 数字校验：答案里的编号/金额/人数在材料全文里找不到 → 很可能是凭印象写错的数字。
         # 让汇总模型只依据材料重出一版；新结论里未落地的数字更少才采用。
         if final_text and evidence and (not deadline or deadline - time.monotonic() > 25):
-            material_all = compose_material(evidence)
+            material_all = _verify_material(evidence)
             bad_numbers = _ungrounded_numbers(final_text, material_all)
             if bad_numbers:
                 trace.counters["number_ungrounded"] = len(bad_numbers)
@@ -1237,7 +1276,7 @@ class Agent:
                     query, evidence, own_answer, context.images, remain, extra=synth_notes
                 )
                 if retry:
-                    retry, _ = ground.check(retry, compose_material(evidence), query)
+                    retry, _ = ground.check(retry, _verify_material(evidence), query)
                     if retry:
                         final_text = retry
                         trace.counters["weak_retry"] = 1
