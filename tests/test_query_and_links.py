@@ -134,6 +134,81 @@ finally:
     search_impl._DDG_GATE.clear()
     search_impl._DDG_GATE.update(_orig_ddg_gate)
 
+# ---------------------------------------------------------------- 2b. 三后端语种分工
+check(
+    "中文问句判为 CJK 主体",
+    search_impl.is_cjk_query("密子君 抖音 个人主页") and search_impl.is_cjk_query("王武帝 知乎"),
+    "",
+)
+check(
+    "英文问句不误判为 CJK 主体",
+    not search_impl.is_cjk_query("Dove's Guide Arundel Castle bells")
+    and not search_impl.is_cjk_query("fast.ai weight decay accuracy plot"),
+    "",
+)
+check(
+    "中英混排按字符占比判断语种",
+    search_impl.is_cjk_query("密子君 Douyin 主页")
+    and not search_impl.is_cjk_query("National Geographic TW YouTube 頻道 最熱門影片"),
+    "",
+)
+_jobs_zh = search_impl._plan_jobs(
+    ["bocha", "firecrawl", "tavily", "bing"],
+    ["密子君 主页 抖音", "密子君", "密子君 抖音"],
+)
+_zh_counts = {name: sum(1 for n, _q in _jobs_zh if n == name) for name in ("bocha", "firecrawl", "tavily", "bing")}
+check(
+    "中文题多变体只给博查/Bing，Tavily 与 Firecrawl 只跑主查询",
+    _zh_counts == {"bocha": 3, "firecrawl": 1, "tavily": 1, "bing": 3},
+    str(_zh_counts),
+)
+_jobs_en = search_impl._plan_jobs(
+    ["bocha", "firecrawl", "tavily", "bing"],
+    ["fast.ai weight decay plot", "fast.ai regularization", "weight decay accuracy"],
+)
+_en_counts = {name: sum(1 for n, _q in _jobs_en if n == name) for name in ("bocha", "firecrawl", "tavily", "bing")}
+check(
+    "英文题多变体只给 Tavily/Bing，博查与 Firecrawl 只跑主查询",
+    _en_counts == {"bocha": 1, "firecrawl": 1, "tavily": 3, "bing": 3},
+    str(_en_counts),
+)
+_w_zh = search_impl._family_weights("王武帝 知乎 回答")
+_w_en = search_impl._family_weights("fast.ai weight decay accuracy plot")
+check("中文题权重博查 > Firecrawl > Tavily", _w_zh["bocha"] > _w_zh["firecrawl"] > _w_zh["tavily"], str(_w_zh))
+check("英文题权重 Tavily > Firecrawl > 博查", _w_en["tavily"] > _w_en["firecrawl"] > _w_en["bocha"], str(_w_en))
+_ranked_en = {
+    "bocha": [
+        {"title": "fast.ai 相关中文文章", "url": "https://cn.example/a", "snippet": "fast.ai 教程与热点文章，内容较长足够展示"}
+    ],
+    "tavily": [
+        {
+            "title": "fast.ai blog",
+            "url": "https://en.example/b",
+            "snippet": "fast.ai blog L2 regularization weight decay accuracy plot details",
+        }
+    ],
+}
+_picked_en = search_impl.fuse(_ranked_en, ["bocha", "tavily"], 2, "fast.ai weight decay plot")
+check("英文题融合时 Tavily 结果排在博查前面", bool(_picked_en) and _picked_en[0]["sources"] == ["tavily"], str(_picked_en[:1]))
+_ranked_zh = {
+    "tavily": [
+        {
+            "title": "某人的知乎回答",
+            "url": "https://t.example/b",
+            "snippet": "王武帝 知乎 高赞回答正文内容较长足够展示",
+        }
+    ],
+    "bocha": [
+        {
+            "title": "王武帝 知乎 回答列表",
+            "url": "https://b.example/a",
+            "snippet": "王武帝 知乎 获赞最高的回答内容摘要较长足够展示",
+        }
+    ],
+}
+_picked_zh = search_impl.fuse(_ranked_zh, ["tavily", "bocha"], 2, "王武帝 知乎 获赞最高的回答")
+check("中文题融合时博查结果排在 Tavily 前面", bool(_picked_zh) and _picked_zh[0]["sources"] == ["bocha"], str(_picked_zh[:1]))
+
 # ---------------------------------------------------------------- 3. 时点锚点
 check("能抽出年月", search_impl.asof_anchor("截至 2026年12月9日 的数据") == (2026, 12), "")
 check("只有年份也能抽", search_impl.asof_anchor("截至2025年，某项排名") == (2025, 0), "")

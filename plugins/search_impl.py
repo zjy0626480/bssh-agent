@@ -62,6 +62,21 @@ def _note_ddg_dead(reason: str = "超时不可达") -> None:
 
 DEFAULT_BACKENDS = "bocha,firecrawl,tavily,bing,bing-global"
 
+_CJK_CHAR_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff]")
+_LATIN_CHAR_RE = re.compile(r"[A-Za-z]")
+
+
+def is_cjk_query(text: str) -> bool:
+    """判断查询是否以中文（CJK）为主体：按字符占比，而不是有没有中文。
+
+    中文主体题交给博查当主检索、英文主体题交给 Tavily 当主检索，避免
+    「英文题被中文引擎返回的热点文章占掉首位」或反过来。
+    """
+    body = text or ""
+    cjk = len(_CJK_CHAR_RE.findall(body))
+    latin = len(_LATIN_CHAR_RE.findall(body))
+    return cjk >= 2 and cjk * 2 >= latin
+
 # 字典/字词类站点：只用来识别「引擎把长查询拆成单字」这种退化，不参与排序权重。
 DICT_HOSTS = (
     "zdic.net", "hanyuguoxue.com", "guoxuedashi.net", "zdic.com", "cidianwang.com",
@@ -1451,7 +1466,26 @@ BACKENDS = {
 # 查询扩展变体交给所有后端跑：Tavily 对自然语言问句和关键词串的召回不同，
 # 两个变体并行发出只多几百毫秒，覆盖度提升明显。
 # Firecrawl 按次计费，不参与多变体：只用主查询跑一次，控制 credit 消耗。
+# 另外只让「语言对口」的付费后端跑多变体（见 _plan_jobs）：中文题博查跑多变体、
+# Tavily 只跑主查询；英文题反过来。这样省额度，也少让非母语引擎的噪声占结果位。
 MULTI_QUERY_BACKENDS = {"bing", "bing-global", "duckduckgo", "tavily", "bocha"}
+
+
+def _plan_jobs(chosen: list[str], queries: list[str]) -> list[tuple[str, str]]:
+    """给每个 (后端, 查询变体) 排任务：付费后端只跑与它语种匹配的多变体。"""
+    if not queries:
+        return []
+    cjk = is_cjk_query(queries[0])
+    jobs: list[tuple[str, str]] = []
+    for name in chosen:
+        multi = name in MULTI_QUERY_BACKENDS
+        if name == "tavily" and cjk:
+            multi = False
+        elif name == "bocha" and not cjk:
+            multi = False
+        variants = queries if multi else queries[:1]
+        jobs.extend((name, q) for q in variants)
+    return jobs
 
 # 尽力而为的慢后端：照常并发提交，但只多等一个很短宽限，没回来就放弃，
 # 不让单个慢接口拖住整轮搜索（实测 Firecrawl 冷启动可到 ~18s，热请求 ~3s）。
@@ -1641,10 +1675,7 @@ def _parallel_search(
     errors: list[str] = []
 
     # 每个 (后端, 查询变体) 一个任务：变体用于扩大召回，不改变单后端的排序语义
-    jobs: list[tuple[str, str]] = []
-    for name in chosen:
-        variants = queries if name in MULTI_QUERY_BACKENDS else queries[:1]
-        jobs.extend((name, q) for q in variants)
+    jobs = _plan_jobs(chosen, queries)
     if not jobs:
         return raw, reports, errors
 
@@ -1910,7 +1941,30 @@ FAMILY_WEIGHTS = {
     "firecrawl": 1.1,  # 独立索引 + 相关片段的 description，作为第二检索源
 }
 
+# 按题目语种分工：中文题博查的索引密度与摘要质量最高；英文题 Tavily/Firecrawl
+# 的海外索引更对口，博查在英文题上容易拿中文热点页凑数（实测会排到首位）。
+CJK_FAMILY_WEIGHTS = {
+    "bing": 1.0,
+    "duckduckgo": 1.0,
+    "tavily": 1.02,
+    "bocha": 1.25,
+    "firecrawl": 1.12,
+}
+LATIN_FAMILY_WEIGHTS = {
+    "bing": 1.0,
+    "duckduckgo": 1.0,
+    "tavily": 1.22,
+    "bocha": 0.9,
+    "firecrawl": 1.15,
+}
+
 FAMILY_WEIGHTS_FALLBACK = 1.0
+
+
+def _family_weights(query: str = "") -> dict[str, float]:
+    if not (query or "").strip():
+        return FAMILY_WEIGHTS
+    return CJK_FAMILY_WEIGHTS if is_cjk_query(query) else LATIN_FAMILY_WEIGHTS
 
 
 def _is_homepage(entry: dict) -> bool:
@@ -1944,6 +1998,7 @@ def fuse(
     - 第一轮跳过完全不相关的条目和站点首页；数量不够时再放宽，保证有结果。
     """
     terms = _query_terms(query)
+    weights = _family_weights(query)
     entries: dict[str, dict] = {}
     for name in chosen:
         family = BACKEND_FAMILY.get(name, name)
@@ -1984,7 +2039,7 @@ def fuse(
     for entry in entries.values():
         entry["score"] = round(
             sum(
-                FAMILY_WEIGHTS.get(family, FAMILY_WEIGHTS_FALLBACK) / (RRF_K + rank)
+                weights.get(family, FAMILY_WEIGHTS_FALLBACK) / (RRF_K + rank)
                 for family, rank in entry["family_rank"].items()
             ),
             5,
@@ -2004,10 +2059,11 @@ def fuse(
     picked: list[dict] = []
     seen: set[str] = set()
     host_count: dict[str, int] = {}
-    # 权重高的后端先出结果（Tavily 已做正文抽取），再按轮次交错保证多样性
+    # 与题干语种匹配的付费后端先出结果（中文题博查、英文题 Tavily），
+    # 再按轮次交错保证多样性
     ordered_backends = sorted(
         chosen,
-        key=lambda name: -FAMILY_WEIGHTS.get(
+        key=lambda name: -weights.get(
             BACKEND_FAMILY.get(name, name), FAMILY_WEIGHTS_FALLBACK
         ),
     )
