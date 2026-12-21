@@ -139,7 +139,9 @@ DEFAULT_SYSTEM = """你是一个联网检索助手，可以调用工具查资料
     给出的公开接口或列表链接；主页标注的字段以打开后的页面为准，不要用二手简介代替。
     抓取结果开头会汇总「个人主页公开资料字段」（账号、IP属地、简介等），主页字段以该结构化块为准。
     题干问「主页公开标注/主页显示/主页公开的」某项时，只认该主页结构化字段：字段里没有就写「未公开」，
-    不要拿百科、报道、其他平台资料补成具体值；题干只问此人某项（未限定主页）而主页缺该项时，
+    不要拿百科、报道、其他平台资料补成具体值；主页只标注「IP属地」而没有单独「所在地」字段时，
+    题目问所在地就按该 IP属地 作答（如「IP属地：上海」→ 所在地「上海」）；主页没有年龄字段就写「未公开」。
+    题干只问此人某项（未限定主页）而主页缺该项时，
     再用「姓名 + 该字段词」检索百科、访谈、报道等公开资料交叉核对；所有来源都没有时写未公开。
     预检索提示只是检索线索不是证据：答案里的专名、昵称、编号必须来自本轮工具抓到的材料，
     不得照抄只在预检索提示里出现、与材料无关的候选。
@@ -247,6 +249,30 @@ SYNTH_SYSTEM = """你是检索结果的汇总员。用户会给你题干和已�
     这类说明句。"""
 
 
+_PAGE_PREFIXES = (
+    "[web_fetch",
+    "[browser_fetch",
+    "[补充页面",
+    "[补充文件",
+    "[hk_disclosure",
+)
+_SEARCH_PREFIXES = ("[web_search", "[补充检索", "[强制检索")
+
+
+def _clip_material(piece: str, quota: int) -> str:
+    """长材料保留首尾：更新日志/表格/脚注/工具追加的提示常在页尾，纯截前 N 字会丢。"""
+    if quota <= 0:
+        return ""
+    if len(piece) <= quota:
+        return piece
+    marker = "\n……（中间省略）……\n"
+    head = max(200, int(quota * 0.62))
+    tail = quota - head - len(marker)
+    if tail <= 0:
+        return piece[:quota]
+    return piece[:head] + marker + piece[-tail:]
+
+
 def compose_material(evidence: list[str], limit: int = 9000) -> str:
     """按「最近抓到的正文 > 早期正文 > 搜索摘要 > 预检索答案」重排证据。
 
@@ -256,10 +282,18 @@ def compose_material(evidence: list[str], limit: int = 9000) -> str:
     pages = [
         item
         for item in evidence
-        if item.startswith(("[web_fetch", "[补充页面", "[补充文件"))
+        if isinstance(item, str) and item.startswith(_PAGE_PREFIXES)
     ]
-    searches = [item for item in evidence if item.startswith("[web_search") or item.startswith("[补充检索")]
-    seeds = [item for item in evidence if item.startswith("[预检索")]
+    searches = [
+        item
+        for item in evidence
+        if isinstance(item, str) and item.startswith(_SEARCH_PREFIXES)
+    ]
+    seeds = [
+        item
+        for item in evidence
+        if isinstance(item, str) and item.startswith("[预检索")
+    ]
     # 有真实抓取正文或检索结果时，预检索提示只当检索线索，不再当证据喂给汇总，
     # 避免它把与正文无关的候选（别的帖子/旧提示里的名字）带进最终答案。
     if pages or searches:
@@ -272,10 +306,10 @@ def compose_material(evidence: list[str], limit: int = 9000) -> str:
     pieces: list[str] = []
     budget = limit
     for position, item in enumerate(ordered):
-        quota = 2600 if position < len(pages) else 1400
-        piece = item[:quota]
+        quota = 3000 if position < len(pages) else 1400
+        piece = _clip_material(item, quota)
         if len(piece) > budget:
-            piece = piece[: max(0, budget)]
+            piece = _clip_material(piece, max(0, budget))
         if not piece:
             break
         pieces.append(piece)
@@ -1172,7 +1206,11 @@ class Agent:
                         "content": content,
                     }
                 )
-                if follow_target and calls_made < max_calls and auto_followed < _AUTO_FOLLOW_PER_QUERY:
+                if (
+                    follow_target
+                    and auto_followed < _AUTO_FOLLOW_PER_QUERY
+                    and (not deadline or deadline - time.monotonic() > 25)
+                ):
                     attempted_urls.add(follow_target)
                     auto_followed += 1
                     follow_args = {"url": follow_target, "max_chars": 6000}
@@ -1185,7 +1223,7 @@ class Agent:
                         summary="自动跟读关键链接",
                     )
                     follow_result = self.registry.call("web_fetch", follow_args, context)
-                    calls_made += 1
+                    # 自动跟读是页面阅读的附带一跳，不占模型的工具调用次数预算
                     if follow_result is not None and follow_result.ok:
                         follow_content = follow_result.content or ""
                         evidence.append(

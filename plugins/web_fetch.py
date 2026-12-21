@@ -65,6 +65,37 @@ def setup(settings: dict) -> None:
     _SETTINGS.update(settings or {})
 
 
+def _clip_text(text: str, limit: int) -> str:
+    """长正文保留首尾：更新日志/表格/脚注常在页尾，硬截前 N 字会把它们丢掉。"""
+    text = text or ""
+    if limit <= 0:
+        return ""
+    if len(text) <= limit:
+        return text
+    marker = "\n……（中间内容省略）……\n"
+    head = max(200, int(limit * 0.65))
+    tail = limit - head - len(marker)
+    if tail <= 0:
+        return text[:limit]
+    return text[:head] + marker + text[-tail:]
+
+
+def _extreme_hint(query: str) -> str:
+    """极值定位题的提示；问题问「领域」时补一句领域口径。"""
+    hint = (
+        "极值定位钩子：本题问的是「最高赞/最高播放/排名第一」那一条的内容，"
+        "不要用账号简介或频道定位去猜领域。先按赞数/播放量/榜位找到那一条具体条目，"
+        "打开它读正文，再回答题干问的字段；本页若只列条目，请抓其中排第一的那一条详情。"
+    )
+    if "领域" in (query or ""):
+        hint += (
+            "\n领域口径：答案写上位学科/行业大类（2-6 字、简体），按该条目的主题/所属问题分类判断"
+            "（如法院判决、侵权责任类内容→法律），不要按条目里的地点或场景词"
+            "（如人行横道、台风现场）归类。"
+        )
+    return hint
+
+
 def _key_link_rows(page: dict, limit: int = 4) -> str:
     links = page.get("key_links") or []
     if not links:
@@ -100,7 +131,7 @@ def _format_multi(pages: list[dict], query: str = "") -> ToolResult:
     blocks: list[str] = []
     wants_visual = _wants_image(query) or _wants_list(query)
     for index, page in enumerate(ok_pages, 1):
-        body = (page.get("text") or "")[:per_limit]
+        body = _clip_text(page.get("text") or "", per_limit)
         # 多页结果同样要回传页面链到的原始文件与正文配图：
         # 单页分支有这两段提示，多页分支若丢掉，模型既看不到图也没法顺着 PDF 继续查。
         links = page.get("doc_links") or []
@@ -232,7 +263,7 @@ def _handle(args: dict, ctx) -> ToolResult:
         )
     header = f"{page.get('title') or '(无标题)'} · {page.get('chars')} 字 · {page.get('quality')}"
     # 回填给模型的正文留够事实即可：整页塞进上下文会让多轮对话的 token 成倍膨胀
-    body = (page.get("text") or "")[:CONTENT_LIMIT]
+    body = _clip_text(page.get("text") or "", CONTENT_LIMIT)
     # 页面里链到的公告/年报/白皮书 PDF 往往才是原始数据所在：把链接交回去，
     # 模型可以再抓一次直接读那份文件，不用指望搜索引擎能直接索引到它。
     links = page.get("doc_links") or []
@@ -265,11 +296,7 @@ def _handle(args: dict, ctx) -> ToolResult:
         body = f"{body}\n\n{key_rows}"
 
     if _wants_extreme(query):
-        body = (
-            f"{body}\n\n极值定位钩子：本题问的是「最高赞/最高播放/排名第一」那一条的内容，"
-            "不要用账号简介或频道定位去猜领域。先按赞数/播放量/榜位找到那一条具体条目，"
-            "打开它读正文，再回答题干问的字段；本页若只列条目，请抓其中排第一的那一条详情。"
-        )
+        body = f"{body}\n\n{_extreme_hint(query)}"
     if _wants_list(query) and _looks_like_list_page(page):
         hint = (
             "这是列表/归档页钩子：不要只答第一条或凭搜索摘要计数。"

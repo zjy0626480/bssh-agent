@@ -1150,9 +1150,16 @@ def _social_profile_block(text: str) -> str:
         ):
             add("简介", stripped)
         after_profile = is_profile_line and after_profile
+    # 主页只有「IP属地」没有单列「所在地」时，把所在地按 IP 属地问答出来，
+    # 避免汇总把「所在地」当成未公开。
+    ip_rows = [row for row in picked if row.startswith("IP属地：")]
+    if ip_rows and not any(row.startswith("所在地") for row in picked):
+        ip_value = ip_rows[0].split("：", 1)[1].strip()
+        if ip_value:
+            picked.append(f"所在地（按IP属地）：{ip_value}")
     if len(picked) < 2:
         return ""
-    return "【个人主页公开资料字段】\n" + "\n".join(picked[:8])
+    return "【个人主页公开资料字段】\n" + "\n".join(picked[:9])
 
 
 def _prepend_blocks(text: str) -> str:
@@ -1165,10 +1172,8 @@ def _prepend_blocks(text: str) -> str:
         if any(row[:40] not in text[:600] for row in rows):
             text = date_block + "\n" + text
     social_block = _social_profile_block(text)
-    if social_block:
-        first_row = social_block.split("\n", 1)[1].split("\n", 1)[0]
-        if first_row not in text[:400]:
-            text = social_block + "\n" + text
+    if social_block and "【个人主页公开资料字段】" not in text:
+        text = social_block + "\n" + text
     youtube_block = _rank_youtube_markdown(text)
     if youtube_block:
         text = youtube_block + "\n" + text

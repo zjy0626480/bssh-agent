@@ -119,8 +119,9 @@ check("只有预检索时仍作为兜底材料保留", "Yuki Yuki" in _m_only, _
 # 校验材料用完整证据：长材料里靠后的学校名/数字不能被 9000 字窗口截掉而误删
 _long_page = (
     "[web_fetch {\"url\": \"https://example.edu/a\"}]\n"
-    + ("填充材料 " * 4000)
-    + "\n证据：作者就读于南京邮电大学，共 120 条"
+    + ("填充材料 " * 2000)
+    + "\n证据：作者就读于南京邮电大学，共 120 条\n"
+    + ("尾部材料 " * 2000)
 )
 _ev_long = [_seed, _long_page]
 _check_material = agent_mod._verify_material(_ev_long)
@@ -130,8 +131,40 @@ check(
     str(len(_check_material)),
 )
 check(
-    "compose_material 汇总窗口确实会截掉后半段",
+    "compose_material 汇总窗口仍会省略中段（靠校验用完整材料兜底）",
     "南京邮电大学" not in agent_mod.compose_material(_ev_long),
+)
+
+# 长材料首尾都要保留：更新日志的 2009 年记录/表格/工具追加提示常在页尾
+_tail_page = (
+    "[web_fetch {\"url\": \"https://example.org/updates\"}]\n"
+    + ("填充材料 " * 2000)
+    + "\n中间事实：甲乙丙丁\n"
+    + ("填充材料 " * 2000)
+    + "\n5 Sep 2009 | 1-3: turning, frame id added | Rod Bickerton via 00008070"
+)
+_m_tail = agent_mod.compose_material([_tail_page])
+check(
+    "compose_material 长页首尾保留、中段省略",
+    "5 Sep 2009" in _m_tail
+    and "00008070" in _m_tail
+    and "中间事实：甲乙丙丁" not in _m_tail
+    and "中间省略" in _m_tail,
+    _m_tail[-160:],
+)
+
+# 浏览器抓取 / 强制检索 / 港股披露证据也要进汇总（此前前缀不在白名单会被丢）
+_extra_kinds = [
+    "[browser_fetch {\"url\": \"https://example.org/b\"}]\n浏览器正文：丙丁",
+    "[强制检索]\n强制检索结果：戊己",
+    "[hk_disclosure 示例公司]\n披露原文：庚辛",
+]
+_m_extra = agent_mod.compose_material([_seed] + _extra_kinds)
+check(
+    "browser_fetch/强制检索/hk_disclosure 证据进入汇总",
+    all(word in _m_extra for word in ("浏览器正文：丙丁", "强制检索结果：戊己", "披露原文：庚辛"))
+    and "Yuki Yuki" not in _m_extra,
+    _m_extra[:200],
 )
 _checked_text, _checked_issues = agent_mod.ground.check(
     "张三；南京邮电大学；共 120 条", _check_material, "谁毕业于哪所学校，共多少条？"
@@ -757,6 +790,62 @@ check(
     "自动跟读结果进入最终汇总并作答",
     "上海" in str(_res_follow.get("answer")),
     str(_res_follow.get("answer")),
+)
+
+# 自动跟读不占 max_tool_calls 预算：max_tool_calls=1 时模型仍能完成抓取 + 自动跟读
+_follow_messages.clear()
+agent_mod.llm.chat = _fake_chat_follow
+try:
+    _inst_follow2 = agent_mod.Agent(
+        {"agent": {"max_rounds": 2, "max_tool_calls": 1}, "llm": {"max_tokens": 1200}},
+        _FakeRegistryFollow(),
+    )
+    _res_follow2 = _inst_follow2.ask("抖音博主个人主页公开标注的年龄和所在地是什么？", deadline_s=120)
+finally:
+    agent_mod.llm.chat = _orig_chat
+check(
+    "自动跟读不占工具调用次数预算",
+    int(((_res_follow2.get("trace") or {}).get("counters") or {}).get("auto_follow") or 0) == 1
+    and "上海" in str(_res_follow2.get("answer")),
+    f"{((_res_follow2.get('trace') or {}).get('counters') or {})}",
+)
+
+# IP属地 会被结构化成「所在地」字段
+_profile_text = (
+    "堆花🌸的抖音 - 抖音\nhttps://www.douyin.com/user/demo\n"
+    "堆花🌸头像 # 堆花🌸 146.8K 2989.8K 抖音号：836201699IP属地：上海 你们都放心"
+)
+_profile_block = fetch_impl._social_profile_block(_profile_text)
+check(
+    "主页只有 IP属地 时补出「所在地（按IP属地）」",
+    "IP属地：上海" in _profile_block and "所在地（按IP属地）：上海" in _profile_block,
+    _profile_block,
+)
+_prepended_once = fetch_impl._prepend_blocks(_profile_text)
+_prepended_twice = fetch_impl._prepend_blocks(_prepended_once)
+check(
+    "主页资料块始终前置且幂等",
+    _prepended_once.startswith("【个人主页公开资料字段】")
+    and _prepended_twice.count("【个人主页公开资料字段】") == 1
+    and "所在地（按IP属地）：上海" in _prepended_once,
+    _prepended_once[:120],
+)
+
+# web_fetch：长正文保留页尾；领域题的极值钩子带领域口径
+from plugins import web_fetch as web_fetch_mod  # noqa: E402
+_long_text = ("前文 " * 1500) + "\n页尾关键：00008070"
+_clipped = web_fetch_mod._clip_text(_long_text, 600)
+check(
+    "web_fetch 长正文截断保留页尾",
+    "页尾关键：00008070" in _clipped and "中间内容省略" in _clipped,
+    _clipped[-80:],
+)
+_hint_domain = web_fetch_mod._extreme_hint("知乎大V获赞最高的回答涉及什么领域？")
+_hint_plain = web_fetch_mod._extreme_hint("知乎大V获赞最高的回答有哪些？")
+check(
+    "领域题的极值钩子补充领域口径且普通题不加",
+    "领域口径" in _hint_domain and "法律" in _hint_domain and "领域口径" not in _hint_plain,
+    _hint_domain[-80:],
 )
 
 # ---------------------------------------------------------------- 8. 配置一致：max_images=3 / 预算 150
