@@ -246,6 +246,92 @@ _ONLY_NUMBER_RE = re.compile(r"只(?:返回|输出|填写|填|写|给出)[^，�
 _DATE_VALUE_RE = re.compile(
     r"(?:19|20)\d{2}\s*[年\-/]\s*\d{1,2}\s*(?:[月\-/]\s*\d{1,2}\s*日?)?|(?:19|20)\d{2}"
 )
+_PCT_QUERY_RE = re.compile(r"多少比例|比例[^，。？?]{0,6}多少|百分之多少|多少百分比|占比(?:是)?多少|占比")
+_PCT_VALUE_RE = re.compile(r"\d+(?:\.\d+)?\s*%")
+_EXPLANATORY_PAREN_RE = re.compile(r"[（(]([^（）()]*)[)）]")
+_LABEL_COLON_RE = re.compile(r"^([^：:]{1,24})[：:]\s*(.+)$")
+
+
+def _tighten_answer(query: str, text: str) -> str:
+    """把已生成结论收敛成「只含字段值」的短答，降低机器判分的格式损失。
+
+    只做格式收敛，不改事实、不新增字段：
+    - 问「多少比例」且答案里只有一个百分数 → 只留百分数；
+    - 去掉不含数字的说明性括注（如「法律领域（……）」→「法律领域」）；
+    - 去掉「第一作者：」「所在地：」这类字段标签前缀；
+    - 「112 和 96」→「112、96」，「1 号和 3 号」→「1号和3号」。
+    """
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    raw = raw.replace("**", "")
+    if _PCT_QUERY_RE.search(query or ""):
+        pcts = _PCT_VALUE_RE.findall(raw)
+        all_numbers = re.findall(r"\d+(?:\.\d+)?", raw)
+        if len(pcts) == 1 and len(all_numbers) == 1:
+            return re.sub(r"\s+", "", pcts[0])
+
+    def _drop(match: re.Match) -> str:
+        inner = match.group(1) or ""
+        if re.search(r"\d", inner):
+            return match.group(0)
+        return ""
+
+    tightened = _EXPLANATORY_PAREN_RE.sub(_drop, raw)
+    if len(tightened.strip(" ，,。；;")) >= 2:
+        raw = tightened
+
+    parts = [
+        part.strip(" ，,。；;")
+        for part in re.split(r"[；;\n]+", raw)
+        if part.strip(" ，,。；;")
+    ]
+    cleaned: list[str] = []
+    for part in parts:
+        match = _LABEL_COLON_RE.match(part)
+        if match:
+            head, tail = match.group(1), match.group(2).strip()
+            if (
+                head
+                and tail
+                and len(head) <= 24
+                and not re.search(r"\d", head)
+                and "http" not in head.lower()
+            ):
+                part = tail
+        # 无冒号的栏目名前缀，如「Layout 代码 2.X1」→「2.X1」（值以数字/字母/中文开头）
+        label = re.match(
+            r"^[^\d：:；;]{1,16}?(?:代码|编号|型号|版本|名称)[：:\s]+([0-9A-Za-z\u4e00-\u9fff].*)$",
+            part,
+        )
+        if label and not part.startswith("《"):
+            part = label.group(1)
+        # 「年龄主页未公开标注」这类说明句收敛成「未公开」
+        if (
+            "未公开" in part
+            and not re.search(r"\d", part)
+            and re.fullmatch(r"[^，,。；;]{0,12}?未公开(?:标注|显示|填写|公开)?", part)
+        ):
+            part = "未公开"
+        # 并列的裸数值「112 和 96」→「112、96」；带量词/编号后缀的「1 号和 3 号」保持原样
+        part = re.sub(
+            r"(?<![\d.])(\d+(?:\.\d+)?)\s*[和与及]\s*(\d+(?:\.\d+)?)"
+            r"(?![\d.]|\s*[号岁年天日月个条件次座台名位只本场部集页万千百元%])",
+            r"\1、\2",
+            part,
+        )
+        part = re.sub(
+            r"(?<=\d)\s+(?=[号岁年天日月个条件次座台名位只本场部集页万千米元%])", "", part
+        )
+        part = re.sub(
+            r"(?<=[\u4e00-\u9fff])\s+(?=\d+(?:\.\d+)?\s*[号岁年天日月个条件次座台名位只本场部集页万千米元%])",
+            "",
+            part,
+        )
+        part = part.strip(" ，,。；;")
+        if part:
+            cleaned.append(part)
+    return "；".join(cleaned) if cleaned else raw.strip(" ，,。；;")
 
 
 def _format_compliance(query: str, text: str) -> str:
@@ -299,6 +385,7 @@ def run_agent(
         text = seed.strip()
         degraded = True
     text = _normalize_units(query, text)
+    text = _tighten_answer(query, text)
     short = extract_short_answer(text)
     strict = _format_compliance(query, short or text)
     if strict:

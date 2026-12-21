@@ -96,8 +96,11 @@ DEFAULT_SYSTEM = """你是一个联网检索助手，可以调用工具查资料
     必须直接打开那个主页或频道页再答。页面是 JS 渲染时，试移动版地址、抓取结果里
     给出的公开接口或列表链接；主页标注的字段以打开后的页面为准，不要用二手简介代替。
     抓取结果开头会汇总「个人主页公开资料字段」（账号、IP属地、简介等），主页字段以该结构化块为准。
-    主页公开字段确实缺少题干问的某项（如年龄/所在地/籍贯）时，再用「姓名 + 该字段词」检索
-    百科、访谈、报道等公开资料交叉核对补充，并注明取值来源；所有公开来源都没有时再如实写未公开。
+    题干问「主页公开标注/主页显示/主页公开的」某项时，只认该主页结构化字段：字段里没有就写「未公开」，
+    不要拿百科、报道、其他平台资料补成具体值；题干只问此人某项（未限定主页）而主页缺该项时，
+    再用「姓名 + 该字段词」检索百科、访谈、报道等公开资料交叉核对，并注明取值来源；所有来源都没有时写未公开。
+    预检索提示只是检索线索不是证据：答案里的专名、昵称、编号必须来自本轮工具抓到的材料，
+    不得照抄只在预检索提示里出现、与材料无关的候选。
 12. 题干用「」或引号括起的名字是整体专名（博主名/账号名/作品名），检索时整体使用，
     不要拆成单字或拼音——拆开容易撞上词典页和同名品牌。
 13. 问「获赞最高/播放量最高/排名第一的那条讲什么」时，答案在那条具体条目里：
@@ -186,12 +189,16 @@ SYNTH_SYSTEM = """你是检索结果的汇总员。用户会给你题干和已�
 13. 只输出字段值本身。不写「材料不足 / 需要进一步核对 / 无法抄录 / 根据搜索结果」这类
     过程说明，不解释为什么没找到，也不复述题干；材料不完整时只给材料里最接近的候选值。
 14. 问「涉及什么领域」只写领域名称（可带「领域」二字），不展开具体案件、视频情节或括号解释；
-    并列的多个数值用「、」连接（如「112、96；14、12」），不要写成句子或补充换算过程。
+    同一问项的并列数值用「、」连接（如「12、34」），不同问项用「；」分隔，不写换算或推导过程。
 15. 题干要求「原样抄录某字段」时，只抄该字段原文，不加引号、不翻译、不改写大小写或标点。
-16. 只写值，不写句子：问姓名只写「张三」，不写「第一作者：张三」；问比例只写「3%」，
-    不写「宽过滤移除了 3% 的 token」；问领域只写「法律」，不写「法律领域（……）」
-    （题干明确要求带「领域」时可写「法律领域」）；并列数值写「112、96；14、12」，
-    不写「112 和 96；14 和 12」，也不写换算或推导过程。"""
+16. 只写值，不写句子：问姓名只写「张三」，不写「第一作者：张三」；问比例只写「42%」，
+    不写「某过滤移除了 42% 的 token」；问领域只写「法律」，不写「法律领域（……）」
+    （题干明确要求带「领域」时可写「法律领域」）；问代码/编号只写代码本身，不写「Layout 代码」
+    这类栏目名；并列数值写「12、34」，不写「12 和 34」，也不写换算或推导过程。
+17. 预检索提示只是检索线索，不是证据：答案里的专名、昵称、编号必须能在本轮抓取到的正文或
+    检索结果里找到，不得照抄只在预检索提示或初稿里出现、与已抓到材料无关的候选。
+18. 某个问项在材料里确实没有时，该问项只写「未公开」，不写「主页未公开标注」「材料中未见」
+    这类说明句。"""
 
 
 def compose_material(evidence: list[str], limit: int = 9000) -> str:
@@ -207,6 +214,10 @@ def compose_material(evidence: list[str], limit: int = 9000) -> str:
     ]
     searches = [item for item in evidence if item.startswith("[web_search") or item.startswith("[补充检索")]
     seeds = [item for item in evidence if item.startswith("[预检索")]
+    # 有真实抓取正文或检索结果时，预检索提示只当检索线索，不再当证据喂给汇总，
+    # 避免它把与正文无关的候选（别的帖子/旧提示里的名字）带进最终答案。
+    if pages or searches:
+        seeds = []
     ordered = list(reversed(pages)) + searches + seeds
     if not ordered:
         return ""
@@ -780,6 +791,11 @@ class Agent:
         agent_cfg = self.config.get("agent", {}) or {}
         max_rounds = int(agent_cfg.get("max_rounds", 6))
         max_calls = int(agent_cfg.get("max_tool_calls", 12))
+        # 推理模型（带 reasoning_content）的思考 token 也算在 max_tokens 里：
+        # 1200 在多页计数类长推理上会被截断成「只有思考、没有正文/工具调用」，
+        # 已有材料却拿不到最终答案。这里给每轮留足输出预算（至少 3000）。
+        llm_conf = self.config.get("llm", {}) or {}
+        round_max_tokens = max(3000, int(agent_cfg.get("max_tokens") or llm_conf.get("max_tokens") or 1200))
         allow = [name for name in (agent_cfg.get("tools") or []) if isinstance(name, str)]
         schemas = [
             item
@@ -878,19 +894,38 @@ class Agent:
                 messages,
                 tools=schemas,
                 timeout=min(remaining, 90.0) if remaining else None,
+                max_tokens=round_max_tokens,
             )
             if not reply.ok:
-                bus.emit("answer", "error", reply.error or "模型不可用")
-                return {
-                    "ok": False,
-                    "query": query,
-                    "answer": "",
-                    "error": reply.error,
-                    "trace": trace.to_dict(),
-                    "events": bus.events,
-                    "rounds": round_no,
-                    "sources": unique_sources(sources),
-                }
+                trace.counters["llm_error"] = int(trace.counters.get("llm_error") or 0) + 1
+                # 已经有抓到的材料时绝不直接放弃：本轮对话模型可能只是推理被截断
+                # 或临时返回空内容，后面的证据汇总仍能依据材料给出答案。
+                has_material = any(
+                    isinstance(item, str) and item and not item.startswith("[预检索")
+                    for item in evidence
+                )
+                if has_material:
+                    bus.emit("round", "warn", "本轮模型未返回可用内容，改用已抓到的材料汇总")
+                    break
+                if round_no >= max_rounds:
+                    bus.emit("answer", "error", reply.error or "模型不可用")
+                    return {
+                        "ok": False,
+                        "query": query,
+                        "answer": "",
+                        "error": reply.error,
+                        "trace": trace.to_dict(),
+                        "events": bus.events,
+                        "rounds": round_no,
+                        "sources": unique_sources(sources),
+                    }
+                messages.append(
+                    {
+                        "role": "user",
+                        "content": "上一轮没有返回可用的正文或工具调用；请直接给出最终答案，或继续调用工具补查。",
+                    }
+                )
+                continue
 
             model_used = reply.model
             trace.usage(reply.usage)

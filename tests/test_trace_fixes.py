@@ -1,0 +1,345 @@
+"""tests/test_trace_fixes.py —— 本轮错题 trace 修复的离线回归（不联网、不调模型）。
+
+覆盖这批改动里的纯规则部分：
+1. index._tighten_answer：比例题收敛、去说明性括注/字段标签、并列数值、
+   缺失项「未公开」收敛（不改变事实，只收敛格式）
+2. compose_material：有真实抓取/检索材料时不再把预检索提示当证据
+3. fetch_impl._markdown_images / _weibo_status_fetch：博文配图地址的回收
+4. fetch 的多 UA 重试顺序（桌面 → 移动 → 通用抓取 UA），404 不重试
+5. Agent.ask：模型轮次返回失败但已有材料时，不判整题失败而是转汇总
+
+用法： python tests/test_trace_fixes.py
+"""
+
+from __future__ import annotations
+
+import sys
+import types
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT))
+
+import index  # noqa: E402
+from core import agent as agent_mod  # noqa: E402
+from core.types import ToolResult  # noqa: E402
+from plugins import fetch_impl  # noqa: E402
+
+results: list[tuple[str, bool, str]] = []
+
+
+def check(name: str, condition: bool, detail: str = "") -> None:
+    results.append((name, bool(condition), detail))
+
+
+# ---------------------------------------------------------------- 1. _tighten_answer
+_t1 = index._tighten_answer(
+    "Anthropic 2024 年报告中，宽过滤（broad filter）移除了多少比例的 token？",
+    "宽过滤（broad filter）移除了 3% 的 token。",
+)
+check("比例题只留百分数", _t1 == "3%", _t1)
+
+_t2 = index._tighten_answer(
+    "该活动占比多少，参与用户有多少人？",
+    "占比 3%；用户 100 人",
+)
+check("多数值题不误收敛成单个百分数", _t2 == "占比3%；用户 100 人", _t2)
+
+_t3 = index._tighten_answer(
+    "知乎某答主获赞最高的回答涉及什么领域？",
+    "法律领域（交通事故责任认定与侵权责任纠纷）",
+)
+check("去掉不含数字的说明性括注", _t3 == "法律领域", _t3)
+
+_t4 = index._tighten_answer(
+    "长安大学两篇论文的第一作者分别是谁？",
+    "海面目标检测论文第一作者：丁健刚；智能网联汽车动态协同换道论文第一作者：王振。",
+)
+check("去掉字段标签前缀", _t4 == "丁健刚；王振", _t4)
+
+_t5 = index._tighten_answer(
+    "Dove's Guide 该钟架更新日期、来源、共用钟架与 Layout 代码？",
+    "5 Sep 2009；Rod Bickerton via 00008070；1 号和 3 号钟共用 1 号钟架；Layout 代码 2.X1",
+)
+check(
+    "钟号保持量词、无冒号栏目名去掉",
+    _t5 == "5 Sep 2009；Rod Bickerton via 00008070；1号和3号钟共用1号钟架；2.X1",
+    _t5,
+)
+
+_t6 = index._tighten_answer(
+    "自注意力示意图里三个问项的两组数值分别是多少？",
+    "112 和 96；14 和 12；0.88 和 0.12",
+)
+check("裸数值并列改成顿号", _t6 == "112、96；14、12；0.88、0.12", _t6)
+
+_t7 = index._tighten_answer(
+    "抖音某博主主页公开标注的年龄和所在地是什么？",
+    "年龄主页未公开标注；所在地：上海（IP属地：上海）。",
+)
+check("主页缺失项收敛为未公开且保留所在地", _t7 == "未公开；上海", _t7)
+
+_t8 = index._tighten_answer(
+    "该博主主页公开标注的年龄和所在地是什么？",
+    "未公开；所在地：四川",
+)
+check("未公开保持并去掉所在地标签", _t8 == "未公开；四川", _t8)
+
+
+# ---------------------------------------------------------------- 2. compose_material
+_seed = "[预检索答案]\n与本题无关的旧候选 Yuki Yuki"
+_page = "[web_fetch {\"url\": \"https://example.com/post\"}]\n正文榜首：小甲"
+_search = "[web_search {\"query\": \"x\"}]\n检索结果：小乙"
+_m_page = agent_mod.compose_material([_seed, _page])
+check("有真实正文时预检索提示不进汇总", "Yuki Yuki" not in _m_page and "小甲" in _m_page, _m_page[:80])
+_m_search = agent_mod.compose_material([_seed, _search])
+check("有检索结果时预检索提示不进汇总", "Yuki Yuki" not in _m_search and "小乙" in _m_search, _m_search[:80])
+_m_only = agent_mod.compose_material([_seed])
+check("只有预检索时仍作为兜底材料保留", "Yuki Yuki" in _m_only, _m_only[:80])
+
+
+# ---------------------------------------------------------------- 3. markdown 配图回收
+_md = (
+    "正文 ![榜单](https://wx1.sinaimg.cn/mw2000/abc.jpg)\n"
+    "![表情](https://face.t.sinajs.cn/x.png)\n"
+    "![图标](https://example.com/static/icon.png)\n"
+    "![矢量](https://example.com/static/a.svg)\n"
+    "![第二张](https://example.com/pic/b.png?x=1)\n"
+)
+_imgs = fetch_impl._markdown_images(_md)
+_urls = [item["url"] for item in _imgs]
+check(
+    "markdown 配图回收并过滤表情/图标/svg",
+    _urls == ["https://wx1.sinaimg.cn/mw2000/abc.jpg", "https://example.com/pic/b.png?x=1"],
+    str(_urls),
+)
+check("markdown 配图保留 alt", _imgs and _imgs[0].get("alt") == "榜单", str(_imgs[:1]))
+
+
+# ---------------------------------------------------------------- 4. 微博状态接口
+class _Resp:
+    def __init__(self, status=200, payload=None, body=b"", content_type="application/json; charset=utf-8"):
+        self.status_code = status
+        self._payload = payload
+        self._body = body
+        self.headers = {"Content-Type": content_type}
+        self.encoding = "utf-8"
+        self.url = ""
+
+    def json(self):
+        if self._payload is None:
+            raise ValueError("no json")
+        return self._payload
+
+    def raise_for_status(self):
+        if self.status_code >= 400:
+            err = fetch_impl.requests.HTTPError(f"{self.status_code} Client Error")
+            err.response = self
+            raise err
+        return None
+
+    def iter_content(self, size):
+        if self._body:
+            yield self._body
+
+    def close(self):
+        return None
+
+
+_orig_get = fetch_impl.requests.get
+_orig_json_fb = fetch_impl._json_fallback
+_orig_proxy = fetch_impl._proxy_text
+_orig_render = fetch_impl._render_scrape
+_orig_find_gaps = agent_mod.find_gaps
+_orig_plan = agent_mod.plan_queries
+_orig_chat = agent_mod.llm.chat
+
+try:
+    fetch_impl._HOST_FAILS.clear()
+    fetch_impl._WEIBO_STATUS_CACHE.clear()
+    _weibo_calls: list[str] = []
+
+    def _fake_weibo_get(url, headers=None, **kwargs):
+        _weibo_calls.append(url)
+        return _Resp(
+            payload={
+                "data": {
+                    "text": "2026年11月粉丝互动榜：第一名 @小甲",
+                    "created_at": "2026-11-30",
+                    "user": {"screen_name": "王者世界"},
+                    "pics": [{"large": {"url": "https://wx1.sinaimg.cn/mw2000/abc.jpg"}}],
+                }
+            }
+        )
+
+    fetch_impl.requests.get = _fake_weibo_get
+    _wpage = fetch_impl.fetch("https://m.weibo.cn/detail/5371368045548039", max_chars=2000)
+    check(
+        "微博博文走状态接口拿到正文与配图",
+        _wpage.get("ok")
+        and _wpage.get("via") == "weibo-status"
+        and "小甲" in _wpage.get("text", "")
+        and [i.get("url") for i in (_wpage.get("page_images") or [])]
+        == ["https://wx1.sinaimg.cn/mw2000/abc.jpg"],
+        str(_wpage)[:160],
+    )
+    check(
+        "微博状态接口地址正确",
+        _weibo_calls == ["https://m.weibo.cn/statuses/show?id=5371368045548039"],
+        str(_weibo_calls),
+    )
+
+    # ---- 5. fetch 多 UA 重试：403 依次试桌面 → 移动 → 通用抓取 UA
+    _ua_seen: list[str] = []
+
+    def _fake_403(url, headers=None, **kwargs):
+        _ua_seen.append((headers or {}).get("User-Agent", ""))
+        err = fetch_impl.requests.HTTPError("403 Client Error")
+        err.response = types.SimpleNamespace(status_code=403)
+        raise err
+
+    fetch_impl._HOST_FAILS.clear()
+    fetch_impl.requests.get = _fake_403
+    fetch_impl._json_fallback = lambda *a, **k: None
+    fetch_impl._proxy_text = lambda *a, **k: None
+    fetch_impl._render_scrape = lambda *a, **k: None
+    _fail_page = fetch_impl.fetch("https://dove.example/updates?tower=10180", max_chars=2000)
+    check(
+        "403 时按桌面→移动→通用抓取 UA 依次重试",
+        _ua_seen == [fetch_impl.USER_AGENT, fetch_impl.ANTI_BOT_UA, fetch_impl.PLAIN_FETCH_UA],
+        str(_ua_seen),
+    )
+    check("三轮 UA 都 403 时如实返回失败", not _fail_page.get("ok"), str(_fail_page)[:80])
+
+    # 换到通用抓取 UA 后 200：应继续解析正文并返回成功
+    _ua_seen2: list[str] = []
+
+    def _fake_403_then_ok(url, headers=None, **kwargs):
+        ua = (headers or {}).get("User-Agent", "")
+        _ua_seen2.append(ua)
+        if ua != fetch_impl.PLAIN_FETCH_UA:
+            err = fetch_impl.requests.HTTPError("403 Client Error")
+            err.response = types.SimpleNamespace(status_code=403)
+            raise err
+        resp = _Resp(
+            body='{"title": "Updates", "content": "Updated 5 Sep 2009 by Rod Bickerton via 00008070"}'.encode("utf-8")
+        )
+        resp.url = url
+        return resp
+
+    fetch_impl._HOST_FAILS.clear()
+    fetch_impl.requests.get = _fake_403_then_ok
+    _ok_page = fetch_impl.fetch("https://dove.example/updates?tower=10180", max_chars=2000)
+    check(
+        "通用抓取 UA 返回 200 时正常出正文",
+        _ok_page.get("ok")
+        and "5 Sep 2009" in _ok_page.get("text", "")
+        and _ua_seen2 == [fetch_impl.USER_AGENT, fetch_impl.ANTI_BOT_UA, fetch_impl.PLAIN_FETCH_UA],
+        str(_ok_page)[:120],
+    )
+
+    # 404 不应换 UA 重试
+    _ua_seen3: list[str] = []
+
+    def _fake_404(url, headers=None, **kwargs):
+        _ua_seen3.append((headers or {}).get("User-Agent", ""))
+        err = fetch_impl.requests.HTTPError("404 Client Error")
+        err.response = types.SimpleNamespace(status_code=404)
+        raise err
+
+    fetch_impl._HOST_FAILS.clear()
+    fetch_impl.requests.get = _fake_404
+    _missing = fetch_impl.fetch("https://dove.example/not-found", max_chars=2000)
+    check("404 不换 UA 重试", (not _missing.get("ok")) and len(_ua_seen3) == 1, str(_ua_seen3))
+
+    # ---- 6. Agent.ask：已有材料时某轮模型失败仍继续汇总
+    import json as _json
+
+    class _FakeRegistry:
+        def schemas(self):
+            return [{"type": "function", "function": {"name": "web_fetch"}}]
+
+        def names(self):
+            return ["web_fetch"]
+
+        def run_hook(self, name, payload):
+            return payload
+
+        def call(self, name, args, context):
+            return ToolResult(
+                ok=True,
+                content="列表页正文：2024-08-01 至 2024-09-30 共 12 条本科生通知",
+                data={"page": {"page_images": []}},
+                elapsed_ms=5,
+            )
+
+    _chat_calls: list[dict] = []
+
+    def _fake_chat(config, messages, tools=None, model=None, **kwargs):
+        _chat_calls.append({"tools": tools, "kwargs": kwargs, "messages": messages})
+        if tools:
+            if len(_chat_calls) == 1:
+                return agent_mod.llm.Reply(
+                    ok=True,
+                    text="先抓取列表页",
+                    model="fake",
+                    tool_calls=[
+                        {
+                            "id": "c1",
+                            "type": "function",
+                            "function": {
+                                "name": "web_fetch",
+                                "arguments": _json.dumps({"url": "https://example.edu/list.htm"}),
+                            },
+                        }
+                    ],
+                )
+            return agent_mod.llm.Reply(ok=False, error="模型输出被截断", model="fake")
+        return agent_mod.llm.Reply(ok=True, text="12 条", model="fake")
+
+    agent_mod.llm.chat = _fake_chat
+    agent_mod.find_gaps = lambda config, query, evidence: []
+    agent_mod.plan_queries = lambda config, query, evidence, missing: []
+    try:
+        _inst = agent_mod.Agent(
+            {"agent": {"max_rounds": 3, "max_tool_calls": 5}, "llm": {"max_tokens": 1200}},
+            _FakeRegistry(),
+        )
+        _res = _inst.ask("某校 2024-08-01 至 2024-09-30 本科生通知共多少条？", deadline_s=120)
+    finally:
+        agent_mod.llm.chat = _orig_chat
+
+    _round_budgets = [c["kwargs"].get("max_tokens") for c in _chat_calls if c["tools"]]
+    check(
+        "模型轮次失败但已有材料时仍汇总出答案",
+        bool(_res.get("ok")) and "12" in str(_res.get("answer")),
+        str(_res.get("answer"))[:60],
+    )
+    check(
+        "模型轮次输出预算至少 3000",
+        bool(_round_budgets) and all((b or 0) >= 3000 for b in _round_budgets),
+        str(_round_budgets),
+    )
+    check(
+        "记录一次 llm_error 计数",
+        int((_res.get("trace") or {}).get("counters", {}).get("llm_error") or 0) == 1,
+        str((_res.get("trace") or {}).get("counters")),
+    )
+finally:
+    fetch_impl.requests.get = _orig_get
+    fetch_impl._json_fallback = _orig_json_fb
+    fetch_impl._proxy_text = _orig_proxy
+    fetch_impl._render_scrape = _orig_render
+    fetch_impl._HOST_FAILS.clear()
+    fetch_impl._WEIBO_STATUS_CACHE.clear()
+    agent_mod.find_gaps = _orig_find_gaps
+    agent_mod.plan_queries = _orig_plan
+    agent_mod.llm.chat = _orig_chat
+
+
+# ---------------------------------------------------------------- 汇总
+passed = sum(1 for _name, ok, _detail in results if ok)
+for name, ok, detail in results:
+    print(f"[{'PASS' if ok else 'FAIL'}] {name}" + (f"  ({detail})" if detail and not ok else ""))
+print(f"\n{passed}/{len(results)} 通过")
+raise SystemExit(0 if passed == len(results) else 1)

@@ -41,6 +41,9 @@ ANTI_BOT_UA = (
     "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 "
     "(KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"
 )
+# 少数站点对普通浏览器 UA 返回 403，却允许搜索引擎/命令行客户端访问；
+# 浏览器 UA 与移动端 UA 都被 401/403/429 拒绝时，再退一步用这个通用抓取 UA 试一次。
+PLAIN_FETCH_UA = "Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)"
 
 DROP_TAGS = (
     "script",
@@ -129,6 +132,52 @@ def _md_image_alt(match: re.Match) -> str:
     if 1 <= len(alt) <= 30 and "Base64-Image" not in alt and alt.lower() != "image":
         return alt
     return ""
+
+
+_MD_IMAGE_URL_RE = re.compile(r"!\[([^\]\n]*)\]\(\s*(https?://[^)\s]+)(?:\s+[^)]*)?\)")
+_MD_IMAGE_NOISE = (
+    "face.t.sinajs.cn",
+    "appstyle/expression",
+    "emoticon",
+    "smiley",
+    "avatar",
+    "logo",
+    "icon",
+    "sprite",
+    "qrcode",
+    "placeholder",
+    "spacer",
+    "tracking",
+    "1x1",
+)
+
+
+def _markdown_images(markdown: str, limit: int = 8) -> list[dict]:
+    """从渲染/代理返回的 markdown 里捡回正文配图地址。
+
+    `_clean_markdown_noise` 会把 `![](图片)` 这类空 alt 图片标记清掉避免挤占正文，
+    但图片地址本身可能正是题目要读的榜单/图表；在清理前先把它收进 page_images，
+    交给 web_fetch 的「本页正文图片」提示与 attach_image 使用。
+    """
+    if not markdown or "![" not in markdown:
+        return []
+    out: list[dict] = []
+    seen: set[str] = set()
+    for match in _MD_IMAGE_URL_RE.finditer(markdown):
+        url = (match.group(2) or "").strip()
+        if not url or url in seen:
+            continue
+        low = url.lower()
+        if any(word in low for word in _MD_IMAGE_NOISE):
+            continue
+        if urlparse(url).path.lower().endswith(".svg"):
+            continue
+        seen.add(url)
+        alt = (match.group(1) or "").strip()[:60] or "正文配图"
+        out.append({"url": url, "alt": alt})
+        if len(out) >= limit:
+            break
+    return out
 
 
 def _clean_markdown_noise(text: str) -> str:
@@ -1252,6 +1301,7 @@ def _firecrawl_scrape(url: str, timeout: float = 8.0) -> dict | None:
     if len(markdown) < 120:
         _FC_SCRAPE_CACHE[url] = (time.time(), None)
         return None
+    page_images = _markdown_images(markdown)
     text = _clean_lines(_collapse(markdown))
     if len(text) < 60:
         _FC_SCRAPE_CACHE[url] = (time.time(), None)
@@ -1268,6 +1318,7 @@ def _firecrawl_scrape(url: str, timeout: float = 8.0) -> dict | None:
         "quality": _quality(len(text), text.count("\n") + 1),
         "truncated": False,
         "text": text,
+        "page_images": page_images,
         "via": "firecrawl",
     }
     _FC_SCRAPE_CACHE[url] = (time.time(), page)
@@ -1356,6 +1407,7 @@ def _tavily_extract(url: str, timeout: float = 8.0) -> dict | None:
     if len(markdown) < 120:
         _TV_EXTRACT_CACHE[url] = (time.time(), None)
         return None
+    page_images = _markdown_images(markdown)
     text = _clean_lines(_collapse(markdown))
     if len(text) < 60:
         _TV_EXTRACT_CACHE[url] = (time.time(), None)
@@ -1371,6 +1423,7 @@ def _tavily_extract(url: str, timeout: float = 8.0) -> dict | None:
         "quality": _quality(len(text), text.count("\n") + 1),
         "truncated": False,
         "text": text,
+        "page_images": page_images,
         "via": "tavily-extract",
     }
     _TV_EXTRACT_CACHE[url] = (time.time(), page)
@@ -1809,6 +1862,101 @@ def _flatten_json(data, prefix: str = "", depth: int = 0) -> list[str]:
     return lines
 
 
+_WEIBO_STATUS_PATTERNS = (
+    re.compile(r"^/detail/([A-Za-z0-9]+)"),
+    re.compile(r"^/status/([A-Za-z0-9]+)"),
+    re.compile(r"^/\d{5,}/([A-Za-z0-9]{10,})"),
+)
+_WEIBO_STATUS_CACHE: dict[str, tuple[float, dict]] = {}
+
+
+def _weibo_status_fetch(
+    url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = ""
+) -> dict | None:
+    """微博单条博文走移动端公开状态接口，拿到正文与配图地址。
+
+    微博网页正文对未登录请求是访客系统/JS 壳，但 `m.weibo.cn/statuses/show?id=` 直接返回
+    JSON（含 text 与 pics[].large.url）。榜单/合影类信息常只在博文配图里，这里把
+    配图地址收进 page_images，后续由「本页正文图片」提示交给 attach_image 读图。
+    """
+    parsed = urlparse(url or "")
+    host = (parsed.netloc or "").lower()
+    if host not in ("m.weibo.cn", "weibo.com", "www.weibo.com"):
+        return None
+    path = parsed.path or ""
+    mid = ""
+    for pattern in _WEIBO_STATUS_PATTERNS:
+        found = pattern.match(path)
+        if found:
+            mid = found.group(1)
+            break
+    if not mid:
+        return None
+    cached = _WEIBO_STATUS_CACHE.get(mid)
+    if cached and time.time() - cached[0] < 300:
+        page = dict(cached[1])
+        page["text"] = page["text"][:max_chars]
+        return page
+    try:
+        response = requests.get(
+            f"https://m.weibo.cn/statuses/show?id={mid}",
+            headers={
+                "User-Agent": ANTI_BOT_UA,
+                "Referer": "https://m.weibo.cn/",
+                "X-Requested-With": "XMLHttpRequest",
+                "Accept": "application/json, text/plain, */*",
+            },
+            timeout=(4, min(max(timeout, 6.0), 15.0)),
+        )
+        if int(response.status_code) != 200:
+            return None
+        payload = response.json()
+    except Exception:
+        return None
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else payload
+    if not isinstance(data, dict) or not (data.get("text") or data.get("pics")):
+        return None
+    body = _plain_fragment(str(data.get("text") or ""))
+    if data.get("longText") and isinstance(data.get("longText"), dict):
+        long_text = _plain_fragment(str(data["longText"].get("content") or ""))
+        if len(long_text) > len(body):
+            body = long_text
+    user = data.get("user") if isinstance(data.get("user"), dict) else {}
+    author = str(user.get("screen_name") or "").strip()
+    created = str(data.get("created_at") or "").strip()
+    head = "【微博正文（公开状态接口）】"
+    if author or created:
+        head += f"作者：{author or '未知'} · 时间：{created or '未知'}"
+    text = f"{head}\n{body}".strip()
+    images: list[dict] = []
+    for index, pic in enumerate(data.get("pics") or [], 1):
+        if not isinstance(pic, dict):
+            continue
+        large = pic.get("large") if isinstance(pic.get("large"), dict) else {}
+        image_url = str(large.get("url") or pic.get("url") or "").strip()
+        if image_url:
+            images.append({"url": image_url, "alt": f"博文配图{index}"})
+    paragraphs = text.count("\n") + 1
+    page = {
+        "ok": True,
+        "url": url,
+        "status": 200,
+        "content_type": "application/json",
+        "title": f"{author}的微博" if author else "微博正文",
+        "chars": len(text),
+        "paragraphs": paragraphs,
+        "quality": _quality(len(text), paragraphs),
+        "truncated": False,
+        "text": text[:max_chars],
+        "page_images": images,
+        "via": "weibo-status",
+    }
+    _WEIBO_STATUS_CACHE[mid] = (time.time(), page)
+    return dict(page)
+
+
 def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "") -> dict:
     url = (url or "").strip()
     parsed = urlparse(url)
@@ -1840,6 +1988,10 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
     zhihu_page = _zhihu_cookie_fetch(url, max_chars=max_chars, timeout=timeout, focus=focus)
     if zhihu_page is not None:
         return zhihu_page
+    # 微博单条博文：走移动端公开状态接口，正文与配图地址一起拿回
+    weibo_page = _weibo_status_fetch(url, max_chars=max_chars, timeout=timeout, focus=focus)
+    if weibo_page is not None:
+        return weibo_page
     # 部分站点只对移动端 UA 放行（桌面 UA 必 403），按域名级规则切换
     agent_ua = ANTI_BOT_UA if _wants_mobile_ua(url) else USER_AGENT
 
@@ -1861,27 +2013,32 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
     response = None
     error_text = ""
     hard_fail = False
-    try:
-        response = _get(agent_ua)
-    except requests.RequestException as exc:
-        status = getattr(getattr(exc, "response", None), "status_code", 0) or 0
-        error_text = f"{type(exc).__name__}: {exc}"
-        # 连接层失败（DNS 解析不了、端口不通）在本机是持续性的，一次就够判定
-        hard_fail = isinstance(exc, requests.ConnectionError)
-        # 只有"被挡住"才值得换身份重试；404 再试也是白花时间
-        if status in (401, 403, 429) and agent_ua != ANTI_BOT_UA:
-            try:
-                response = _get(ANTI_BOT_UA)
-            except requests.RequestException as second:
-                error_text = f"{type(second).__name__}: {second}"
-                hard_fail = hard_fail or isinstance(second, requests.ConnectionError)
-        if response is None:
-            response = _json_fallback(url, timeout)
+    status = 0
+    # 只有"被挡住"（401/403/429）才值得换身份重试：桌面 UA → 移动端 UA → 通用抓取 UA；
+    # 404/连接失败再换 UA 也是白花时间。
+    candidate_uas = [agent_ua]
+    for alternative in (ANTI_BOT_UA, PLAIN_FETCH_UA):
+        if alternative not in candidate_uas:
+            candidate_uas.append(alternative)
+    for ua in candidate_uas:
+        try:
+            response = _get(ua)
+            break
+        except requests.RequestException as exc:
+            status = getattr(getattr(exc, "response", None), "status_code", 0) or 0
+            error_text = f"{type(exc).__name__}: {exc}"
+            # 连接层失败（DNS 解析不了、端口不通）在本机是持续性的，一次就够判定
+            hard_fail = isinstance(exc, requests.ConnectionError)
+            if status not in (401, 403, 429):
+                break
+    if response is None:
+        response = _json_fallback(url, timeout)
         if response is None:
             # 站点级反爬（政务站、百科、强反爬站点常见）：交给文本代理读一次
             proxied = _proxy_text(url, timeout)
             if proxied is not None:
                 raw_text = proxied["text"]
+                proxied["page_images"] = proxied.get("page_images") or _markdown_images(raw_text)
                 if focus:
                     raw_text = _focus_window(raw_text, focus, max(max_chars, 6000))
                 raw_text = _prepend_blocks(raw_text)
@@ -2036,6 +2193,8 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
                 text = scraped["text"]
                 title = scraped.get("title") or title
                 via = scraped.get("via") or "firecrawl"
+                if not page_images:
+                    page_images = list(scraped.get("page_images") or [])
 
     # 长文/大 CSV 的 focus 定位：之前只在代理/渲染兜底分支生效，正常抓到的
     # 116 万字 CSV 用 focus 仍只返回开头。这里统一在截断前按关键词收窄。
