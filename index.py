@@ -446,9 +446,16 @@ def _is_english_query(query: str) -> bool:
 
 
 def _localize_list_answer(query: str, short: str, long_output: bool) -> str:
-    """英文题的并列答案用英文逗号，不用中文顿号（判分按英文列表切分时顿号不算分隔符）。"""
-    if short and not long_output and _is_english_query(query):
-        return short.replace("、", ", ")
+    """英文题的并列答案用英文逗号，不用中文顿号（判分按英文列表切分时顿号不算分隔符）。
+
+    长答案里的 Markdown 表格保持原样（单元格内可能本来就有顿号）；只有非表格的
+    英文长清单才把顿号换成英文逗号。
+    """
+    if short and _is_english_query(query):
+        if not long_output or (
+            "|" not in short and signals.LIST_OUTPUT_RE.search(query or "")
+        ):
+            return short.replace("、", ", ")
     return short
 
 

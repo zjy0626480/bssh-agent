@@ -25,8 +25,8 @@ IMAGE_DEPENDENT_RE = re.compile(
 )
 # 列表/统计题：答案来自列表页逐条计数或榜单条目，不是某一条新闻摘要。
 LIST_DEPENDENT_RE = re.compile(
-    r"统计|共\s*\d*\s*多少条|多少条|哪些.*通知|列出|列表|目录下|发布.*期间|"
-    r"互动榜|榜单|排行榜|排名第一|粉丝榜",
+    r"统计|共\s*\d*\s*多少条|多少条|哪些.*通知|目录下|发布.*期间|"
+    r"互动榜|榜单|排行榜|排名第一|粉丝榜|列表页|归档页|完整清单|逐条列出",
     re.I,
 )
 # 极值定位题：答案来自「最高赞/最高播放」那一条具体条目的内容。
@@ -96,7 +96,13 @@ WANTS_NUMBER_RE = re.compile(
 # 题目在问「学历/学校/身份/年级」这类要落到具体值的字段。
 WANTS_IDENTITY_RE = re.compile(r"学历|就读|毕业|学校|大学|几年级|什么专业|身份|出生|籍贯")
 # 题干问主页字段/年龄/所在地 → 自动跟读账号主页入口。
-HOME_QUERY_RE = re.compile(r"主页|个人主页|账号主页|主页公开|主页显示|年龄|所在地|籍贯|简介|签名|IP属地")
+# 「报考年龄/年龄要求」是表格列名或招考条件，不是在问某个人的年龄，必须排除，
+# 否则表格题会被误注入主页口径、还可能触发无用的主页跟读。
+HOME_QUERY_RE = re.compile(
+    r"主页|个人主页|账号主页|主页公开|主页显示|所在地|籍贯|"
+    r"(?<!公司)(?<!项目)(?<!产品)简介|签名|IP属地|"
+    r"(?<!报考)(?<!报名)(?<!招聘)年龄(?!要求|限制|范围|条件|在|至|[:：\d])"
+)
 # 题干问更新/历史/日期/来源 → 自动跟读更新日志/历史记录入口。
 UPDATE_QUERY_RE = re.compile(r"更新|修改|修订|变更|历史|日志|记录|来源|日期|版本|何时|什么时候")
 # 指定来源题：题干点名了要去某官网/主页/频道/账号查（含 @handle）。
@@ -123,11 +129,21 @@ TABLE_OUTPUT_RE = re.compile(
     r"markdown\s*表格|以.{0,20}表格",
     re.I,
 )
+# 「正文第 6 项列出的日期」这类句中出现的「列出」只是在指代某个条目，
+# 不是要求把结果列成清单；只有明确的穷尽/逐条/列表输出措辞才算清单题。
 LIST_OUTPUT_RE = re.compile(
-    r"列出|列举|罗列|逐一列出|全量列出|"
-    r"\blist\s+(?:these|those|the|all|every)\b|\blist\s+all\b|"
-    r"\bfor each\b|\bin descending order\b|\balphabetically\b|"
-    r"所有.{0,8}(?:名单|列表|项目|条目|公司|单位)",
+    r"逐一列出|全量列出|全部列出|完整列出|逐条列出|分别列出|罗列|"
+    r"列出(?:所有|全部|以下|这[些个]|这\s*\d+\s*[个家项条所]|各[个项条]|每一?[个项条家])|"
+    r"(?:所有|全部|完整|全量|逐一|逐条).{0,8}(?:名单|列表|清单|条目)|"
+    r"(?:输出|整理成|生成|给出).{0,6}(?:清单|列表)|完整清单|"
+    r"\blist\s+(?:these|those|the|all|every)\b|\blist\s+all\b|\bfor each\b|"
+    r"\bin descending order\b|\balphabetically\b",
+    re.I,
+)
+# 明确要求「穷尽/逐条」的清单强度词：命中才把清单题判为长答案（多行输出）。
+LIST_COMPLETE_RE = re.compile(
+    r"逐一|全量|全部|所有|完整|逐条|分别|每一?[个项条家]|各[个项条家]|"
+    r"\bfor each\b|\ball\b|\bevery\b|\balphabetically\b|\bdescending\b|\beach\b",
     re.I,
 )
 # 题干带了明确的结构化输出要求（表头/列名/代码块/一整个表格）。
@@ -149,10 +165,13 @@ def wants_long_answer(query: str) -> bool:
     text = query or ""
     if TABLE_OUTPUT_RE.search(text):
         return True
-    if LIST_OUTPUT_RE.search(text) and STRUCTURED_OUTPUT_RE.search(text):
+    if not LIST_OUTPUT_RE.search(text):
+        return False
+    # 结构化输出要求 + 列表措辞，或明确的穷尽/逐条清单要求，才是长清单；
+    # 普通短问句里顺带出现的「列出」不再触发长答案预算。
+    if STRUCTURED_OUTPUT_RE.search(text):
         return True
-    # 英文长题干里要求逐一列出一串结果（如 "List these ... in descending order"）
-    return bool(LIST_OUTPUT_RE.search(text) and len(text) > 160)
+    return bool(LIST_COMPLETE_RE.search(text))
 
 
 def wants_image(query: str) -> bool:

@@ -23,6 +23,8 @@ NAME = "multimodal"
 _SETTINGS: dict = {"max_images": 3, "inline": True, "max_bytes": 4_000_000}
 
 IMAGE_EXT = (".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp")
+# 同一题内已下载成功的图片 data URI（按地址缓存，失败不缓存以便重试）
+_DATA_URI_CACHE: dict[str, tuple[str, str]] = {}
 # 图床防盗链：部分图片 CDN 只接受来自自家站点的 Referer（否则 403/空响应）。
 # 这是域名级抓取能力规则，不涉及任何题目。
 IMAGE_REFERERS = (
@@ -209,7 +211,11 @@ def _upscale_small_image(raw: bytes, mime: str, limit: int) -> tuple[bytes, str]
 
 
 def to_data_uri(ref: str, max_bytes: int | None = None) -> tuple[str, str]:
-    """把图片引用转成 data URI；返回 (uri, error)。"""
+    """把图片引用转成 data URI；返回 (uri, error)。
+
+    同一题里题干图片会被用于首轮消息与最终汇总（可能还有多轮看图），
+    下载一次后按地址缓存成功的 data URI，避免重复联网下载拖慢整题时间。
+    """
     limit = int(max_bytes or _SETTINGS.get("max_bytes", 4_000_000))
     ref = (ref or "").strip().strip("<>\"'")
     if ref.startswith("data:"):
@@ -221,6 +227,9 @@ def to_data_uri(ref: str, max_bytes: int | None = None) -> tuple[str, str]:
             ref = ref[1:]
 
     if ref.startswith("http://") or ref.startswith("https://"):
+        cached = _DATA_URI_CACHE.get(ref)
+        if cached is not None:
+            return cached
         raw, mime, error = _download_image(ref, limit)
         if error:
             return "", error
@@ -236,7 +245,12 @@ def to_data_uri(ref: str, max_bytes: int | None = None) -> tuple[str, str]:
             return "", "文件不是有效图片"
 
     raw, mime = _upscale_small_image(raw, mime, limit)
-    return f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}", ""
+    result = (f"data:{mime};base64,{base64.b64encode(raw).decode('ascii')}", "")
+    if ref.startswith("http://") or ref.startswith("https://"):
+        if len(_DATA_URI_CACHE) >= 8:
+            _DATA_URI_CACHE.clear()
+        _DATA_URI_CACHE[ref] = result
+    return result
 
 
 def build_content(text: str, images: list[str]) -> list[dict]:

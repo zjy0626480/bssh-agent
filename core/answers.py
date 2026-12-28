@@ -38,29 +38,42 @@ _URL_QUERY_RE = re.compile(
 )
 
 
+_FENCE_LANGS = {"", "markdown", "md", "text", "plaintext", "txt", "csv"}
+
+
 def unwrap_code_fence(text: str) -> str:
-    """答案整段是 Markdown 代码块时剥掉围栏与语言标签（表格答案常见）。"""
+    """答案整段是 Markdown 代码块时剥掉围栏与语言标签（表格答案常见）。
+
+    模型输出并不总是规范的「围栏独占一行」：常见变体是
+    ```markdown | 列1 | 列2 |   （语言标签与表头挤在同一行），或闭合围栏粘在末行。
+    这里把开头的三个反引号、语言标签（同行或下一行）以及末尾闭合围栏都去掉，
+    只保留表头/正文本身。
+    """
     raw = (text or "").strip()
     if not raw:
         return ""
-    match = _FENCE_FULL_RE.match(raw)
-    if match:
-        inner = (match.group(2) or "").strip()
-        if inner:
-            raw = inner
-    elif raw.startswith("```"):
+    if raw.startswith("```"):
         lines = raw.splitlines()
-        first = lines[0].strip().lstrip("`").strip().lower()
-        if first in ("", "markdown", "md"):
-            # 去掉 markdown 围栏行（含未闭合的截断输出与中间的收尾围栏），其余内容原样保留
-            kept = [
-                line
-                for line in lines[1:]
-                if line.strip().lower() not in ("```", "```markdown", "```md")
-            ]
-            candidate = "\n".join(kept).strip()
-            if candidate:
-                raw = candidate
+        first = lines[0]
+        body_first = first[3:].lstrip()  # 去掉开头的 ```
+        # 语言标签与内容可能在同一行：```markdown | A | B |
+        label, sep, same_line = body_first.partition(" ")
+        if label.lower() in _FENCE_LANGS:
+            head_content = same_line.strip() if sep else ""
+        else:
+            # 没有语言标签、内容直接接在反引号后（少见）：整行都当归内容
+            head_content = body_first.strip()
+        kept = [
+            line
+            for line in lines[1:]
+            if line.strip().lower() not in ("```", "```markdown", "```md")
+        ]
+        body = "\n".join(kept)
+        if head_content:
+            body = head_content + ("\n" + body if body else "")
+        raw = body.strip()
+        # 闭合围栏与最后一行内容粘在一起：... | ``` 或 ... | ```markdown
+        raw = re.sub(r"\s*```(?:markdown|md)?\s*$", "", raw, flags=re.I).strip()
     raw = _FENCE_TAG_LINE_RE.sub("", raw)
     raw = _FENCE_TAG_INLINE_RE.sub("", raw)
     return raw.strip()

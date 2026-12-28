@@ -159,7 +159,7 @@ def _clip_material(piece: str, quota: int) -> str:
     return piece[:head] + marker + piece[-tail:]
 
 
-def compose_material(evidence: list[str], limit: int = 9000) -> str:
+def compose_material(evidence: list[str], limit: int = 9000, page_quota: int = 3000) -> str:
     """按「最近抓到的正文 > 早期正文 > 搜索摘要 > 预检索答案」重排证据。
 
     材料是按调用顺序累积的：越靠后的抓取越针对缺口（定向补检、顺原始文件多跳），
@@ -192,7 +192,7 @@ def compose_material(evidence: list[str], limit: int = 9000) -> str:
     pieces: list[str] = []
     budget = limit
     for position, item in enumerate(ordered):
-        quota = 3000 if position < len(pages) else 1400
+        quota = page_quota if position < len(pages) else 1400
         piece = _clip_material(item, quota)
         if len(piece) > budget:
             piece = _clip_material(piece, max(0, budget))
@@ -393,10 +393,16 @@ def synth_answer(
     extra：程序侧的核对提示（例如"答案里的数字在材料里找不到"）。
     """
     long_output = signals.wants_long_answer(query)
+    page_quota = 3000
     if long_output:
-        # 表格/清单题往往横跨多个实体、多列字段，证据窗口需要比短答题更宽
-        material_limit = max(material_limit, 15000)
-    material = compose_material(evidence, limit=material_limit) or "（没有抓到任何材料）"
+        # 表格/清单题往往横跨多个实体、多列字段，证据窗口需要比短答题更宽：
+        # 每个主体/来源页面多给正文配额，避免多公司或多页清单的后半部分被截掉。
+        material_limit = max(material_limit, 20000)
+        page_quota = 5000
+    material = (
+        compose_material(evidence, limit=material_limit, page_quota=page_quota)
+        or "（没有抓到任何材料）"
+    )
     user_text = f"题干：{query}\n\n材料：\n{material}"
     if extra:
         user_text += f"\n\n{extra}"
@@ -535,6 +541,12 @@ _WEAK_MARKERS = (
     "无法确定", "无法获取", "无法确认", "不确定", "暂无", "不详", "材料中没", "材料中没有",
     "未给出", "未列示", "未单独列示", "未载明", "未载", "未写明", "未明确",
     "not mentioned", "not disclosed", "not available",
+    # 英文放弃式措辞：只说"材料不足以确定"而不给候选值，同样等于没答出来
+    "do not contain sufficient", "does not contain sufficient",
+    "insufficient information", "insufficient data", "not enough information",
+    "cannot be determined", "could not be determined", "cannot determine",
+    "unable to determine", "unable to identify", "cannot identify",
+    "cannot be identified", "no relevant information", "no information available",
 )
 
 
@@ -634,6 +646,16 @@ def _weak_answer(answer: str, query: str) -> bool:
     text = (answer or "").strip()
     if not text:
         return True
+    # Markdown 表格单独判定：只有整表都是占位符才算没答出来。
+    # 表格里个别单元格按题干要求填「未公开/」是合法的，不能因一个占位格就把
+    # 整张已查到的表判弱答案去重复补检索。
+    table_rows = [
+        line for line in text.splitlines() if line.strip().startswith("|") and line.count("|") >= 2
+    ]
+    if len(table_rows) >= 2:
+        if _placeholder_only_table(text):
+            return True
+        return bool(answers.looks_broken_answer(text, query))
     lowered = text.lower()
     if any(marker in text or marker in lowered for marker in _WEAK_MARKERS):
         return True
@@ -1493,6 +1515,9 @@ class Agent:
         # 统一汇总：只喂证据、温度 0，避免多轮上下文把结论带偏
         remain = (deadline - time.monotonic()) if deadline else None
         synth_notes = _synth_notes(query)
+        # 长表清单横跨多页，校验窗口过小会把材料后半段的真值误判成「材料未出现」；
+        # 校验只做子串/数字比对，多拼几万字成本可以忽略。
+        verify_limit = 200000 if long_output else 60000
         final_text = (
             self._synth(
                 query,
@@ -1538,7 +1563,7 @@ class Agent:
         # 溯源校验：把材料里查不到的学校名/学历层次剔掉，避免一句臆造毁掉整题
         issues: list[str] = []
         if final_text and evidence:
-            final_text, issues = ground.check(final_text, _verify_material(evidence), query)
+            final_text, issues = ground.check(final_text, _verify_material(evidence, verify_limit), query)
             if issues:
                 trace.counters["ground_issues"] = len(issues)
                 bus.emit("verify", "warn", "；".join(issues[:2]))
@@ -1560,7 +1585,7 @@ class Agent:
                             extra=synth_notes, max_tokens=synth_max_tokens
                         )
                         if retry:
-                            retry, _ = ground.check(retry, _verify_material(evidence), query)
+                            retry, _ = ground.check(retry, _verify_material(evidence, verify_limit), query)
                             if retry:
                                 final_text = retry
                                 trace.counters["ground_retry"] = 1
@@ -1572,7 +1597,7 @@ class Agent:
             not deadline
             or deadline - time.monotonic() > (60 if long_output else 25)
         ):
-            material_all = _verify_material(evidence)
+            material_all = _verify_material(evidence, verify_limit)
             bad_numbers = _ungrounded_numbers(final_text, material_all)
             if bad_numbers:
                 trace.counters["number_ungrounded"] = len(bad_numbers)
@@ -1604,7 +1629,9 @@ class Agent:
             and _weak_answer(final_text, query)
             and (
                 not deadline
-                or deadline - time.monotonic() > (85 if long_output else 45)
+                # 长答案探索阶段提前 80s 收尾，剩余最多只有 ~80s；阈值必须低于它，
+                # 否则长表的占位/碎片答案永远进不了补检索分支。
+                or deadline - time.monotonic() > (55 if long_output else 45)
             )
         ):
             if _wants_number(query):
@@ -1637,18 +1664,27 @@ class Agent:
                     extra=weak_note, max_tokens=synth_max_tokens
                 )
                 if retry:
-                    retry, _ = ground.check(retry, _verify_material(evidence), query)
+                    retry, _ = ground.check(retry, _verify_material(evidence, verify_limit), query)
                     if retry and not answers.looks_broken_answer(retry, query):
                         final_text = retry
                         trace.counters["weak_retry"] = 1
 
-        # 兜底：最终答案仍是引用碎片（如 "]](https://...)"）时，不要把碎片交出去。
-        # 优先用模型自己的作答，其次从材料里取一句带值的候选。
-        if answers.looks_broken_answer(final_text, query):
+        # 兜底：最终答案仍是引用碎片（如 "]](https://...)"）或整表占位/放弃式措辞时，
+        # 不要把这种答案交出去。优先用模型自己的作答，其次从材料里取一句带值的候选。
+        if (
+            answers.looks_broken_answer(final_text, query)
+            or _placeholder_only_table(final_text)
+            or (len(final_text) > 150 and _weak_answer(final_text, query))
+        ):
             candidates = [own_answer, _fallback_from_evidence(query, evidence) if evidence else ""]
             for candidate in candidates:
                 candidate = (candidate or "").strip()
-                if candidate and not answers.looks_broken_answer(candidate, query):
+                if (
+                    candidate
+                    and not answers.looks_broken_answer(candidate, query)
+                    and not _placeholder_only_table(candidate)
+                    and not _weak_answer(candidate, query)
+                ):
                     final_text = candidate
                     trace.counters["broken_answer_fallback"] = 1
                     break

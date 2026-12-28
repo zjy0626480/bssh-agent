@@ -1817,6 +1817,84 @@ finally:
     index._seed_answer = _orig_seed_for_test
 
 
+# 11.8 深度排查修复：长答案/主页信号误判、同行围栏清理、占位表与英文放弃式判定
+check(
+    "句中「列出的日期」不误判为长答案清单题",
+    not signals_mod.wants_long_answer(
+        "先数出图片中的骰子总数，用这个数作为 RFC 编号。请调用网页搜索工具找到 RFC Editor "
+        "官网的对应文档，再用网页抓取工具打开原文，查出正文第 6 项列出的日期。"
+        "只返回 YYYY-MM-DD 格式的日期。\n![附件 1](https://example.com/a.png)"
+    ),
+)
+check(
+    "英文 list ... alphabetically 判为长清单题",
+    signals_mod.wants_long_answer(
+        "Of the threatened fish in the Black Sea, which species are classified as Vulnerable "
+        "and live in a reef-associated habitat? Please list the fish alphabetically. Use fishbase.org data."
+    ),
+)
+_list_table_q = (
+    "我需要搜集四川省内法院聘用制书记员的招考信息，请以一整个Markdown表格的格式输出，"
+    "列名依次为招聘单位、招聘岗位、招聘人数、报考年龄、进面比例、报名时间。"
+)
+check(
+    "表格列名「报考年龄」不误判为主页字段题",
+    not signals_mod.wants_profile(_list_table_q) and signals_mod.wants_table(_list_table_q),
+)
+check(
+    "真正问年龄的主页题仍命中",
+    signals_mod.wants_profile("她主页公开的年龄是多少？") and signals_mod.wants_profile("这个博主今年年龄多大"),
+)
+_inline_fence = "```markdown | A | B |\n|---|---|\n| 1 | 2 |\n```"
+check(
+    "最终答案清理：语言标签与表头同行的围栏也剥干净",
+    answers_mod.clean_answer_text(_inline_fence, _table_q) == "| A | B |\n|---|---|\n| 1 | 2 |",
+    answers_mod.clean_answer_text(_inline_fence, _table_q)[:40],
+)
+check(
+    "部分单元格未公开的表格不判弱答案",
+    not agent_mod._weak_answer("| A | B |\n|---|---|\n| 甲公司 | 未公开 |\n| 乙公司 | 2024 |", _table_q),
+)
+check(
+    "整表占位的表格判弱答案",
+    agent_mod._weak_answer("| A | B |\n|---|---|\n| 未公开 | 未公开 |", _table_q),
+)
+check(
+    "英文放弃式结论判弱答案",
+    agent_mod._weak_answer(
+        "The provided sources do not contain sufficient information to identify the season.",
+        "Which television season satisfies these conditions?",
+    ),
+)
+check(
+    "英文清单长答案把顿号换成英文逗号",
+    index._localize_list_answer(
+        "Please list the fish alphabetically.", "Alepes djedaba、Balistes capriscus", True
+    )
+    == "Alepes djedaba, Balistes capriscus",
+)
+check(
+    "英文表格长答案不改单元格标点",
+    index._localize_list_answer(
+        "Please output one markdown table.", "| A | B |\n|---|---|\n| 甲、乙 | 2 |", True
+    ).endswith("| 甲、乙 | 2 |"),
+)
+check(
+    "普通长标题题不因标点转换被改动",
+    index._localize_list_answer(_pado, "A、B", True) == "A、B",
+)
+
+_long_pages = [
+    f"[web_fetch 页{n}]\n" + "甲" * 3100 + f" MARK{n} " + "甲" * 1400
+    for n in (1, 2, 3)
+]
+_long_material = agent_mod.compose_material(_long_pages, limit=20000, page_quota=5000)
+check(
+    "长表材料窗口放宽到每页 5000 字（覆盖 3000 字后的内容）",
+    all(mark in _long_material for mark in ("MARK1", "MARK2", "MARK3")),
+    str([mark in _long_material for mark in ("MARK1", "MARK2", "MARK3")]),
+)
+
 # ---------------------------------------------------------------- 汇总
 passed = sum(1 for _name, ok, _detail in results if ok)
 for name, ok, detail in results:
