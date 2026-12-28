@@ -1,8 +1,14 @@
 """core.signals：题干形态信号（纯规则、无实体、全层共享，只用标准库）。
 
-agent / web_fetch / web_search 对「题干在问什么」的判断必须一致：
+agent / web_fetch / web_search / search_impl / index 对「题干在问什么」的判断必须一致：
 同一句「共多少条」如果在 agent 层算列表统计、在抓取层不算，钩子与提示就会错位；
-过去两层各存一份同样的正则，改一处漏一处。这里统一收口，调用方只做别名引用。
+过去各层各存一份同样的正则，改一处漏一处。这里统一收口，调用方只做别名引用。
+
+两类形态分开处理：
+- 结构化优先：能从工具返回的结构化块直接读到的（主页字段、页面日期、列表条目、
+  页面分类、focus 命中行…），由 plugins/fetch_impl 抽成【…】块交给模型，不靠这里的正则；
+- 正则兜底：这里只保留「决定策略与钩子是否触发」的问句形状判断（是否列表题、
+  是否快照题、是否领域题、是否财报题…），不用于从正文里抠答案。
 
 约束：只放与具体题目、站点、人名、机构无关的「问句形状」判断。
 core 不依赖 plugins，plugins 可以 import 本模块。
@@ -12,13 +18,14 @@ from __future__ import annotations
 
 import re
 
+# ---------------------------------------------------------------- 任务形态
 # 图内数据题：结论来自页面配图上的数字/标注，正文抓取不能替代看图。
 IMAGE_DEPENDENT_RE = re.compile(
     r"示意图|折线图|曲线图|柱状图|图表|图中|图上|图片中|截图|插图|图像", re.I
 )
 # 列表/统计题：答案来自列表页逐条计数或榜单条目，不是某一条新闻摘要。
 LIST_DEPENDENT_RE = re.compile(
-    r"统计|共\s*\d*\s*多少条|多少条|哪些.*通知|列表|目录下|发布.*期间|"
+    r"统计|共\s*\d*\s*多少条|多少条|哪些.*通知|列出|列表|目录下|发布.*期间|"
     r"互动榜|榜单|排行榜|排名第一|粉丝榜",
     re.I,
 )
@@ -27,6 +34,10 @@ EXTREME_ITEM_RE = re.compile(
     r"获赞最高|点赞最多|播放量最高|播放最多|观看最多|热度最高|最受欢迎|"
     r"最高赞|最多赞|赞最多|排名第一的(?:回答|视频|作品|帖子)",
     re.I,
+)
+# 领域题：答案要落到一个上位学科/行业大类，输出时需要收敛成单个领域词。
+DOMAIN_QUERY_RE = re.compile(
+    r"(?:什么|哪个|哪一|哪些|何种)领域|涉及.{0,8}领域|属于.{0,8}领域|领域(?:是|为)?(?:什么|哪)"
 )
 
 # 时点快照型问题：题干带「截至某日」，问的是会随时间变化的累计数/排名/占比。
@@ -38,7 +49,53 @@ SNAPSHOT_FIELD_RE = re.compile(
     r"用户数|会员数|注册数|发行量|销量|人口|人数|数量"
 )
 
+# ---------------------------------------------------------------- 题型口径
+# 指定文档原文题：点名了「某机构发布的博客/报告/公告里某个比例/数字」。
+PRIMARY_DOC_RE = re.compile(
+    r"博客|报告中|报告里|公告中|公告里|白皮书中|论文中|官方.*(?:发布|公布)|"
+    r"发布的.*(?:博客|文章|报告|声明)",
+    re.I,
+)
+# 日期角色区分：题干点名要「实际举行/举办日期」并提醒区别于「通知/发布日期」。
+EVENT_DATE_RE = re.compile(
+    r"实际举行|实际举办|举行日期|举办日期|召开日期|区别于.*日期|区分.*(?:发布|通知).*日期|"
+    r"不是.*发布日期|通知发布日期和报告日期",
+    re.I,
+)
+# 溯源/首创类问题：「最早提出者/首创者/原始出处」。
+ATTRIBUTION_Q_RE = re.compile(
+    r"最早提出|首次提出|最早由谁|最早是谁|首创者|原创者|原始出处|出处是谁|是谁提出"
+)
+# 公司财报科目与披露文档：两个都命中才算财报题（触发公告预取/口径提示）。
+FIN_ITEM_RE = re.compile(
+    r"开支|開支|费用|費用|支出|成本|营收|營收|营业收入|營業收入|收入|净利润|淨利潤"
+    r"|利润|利潤|毛利|亏损|虧損|研发|研發|销售|銷售|现金流|現金流|资产|資產|负债|負債"
+)
+FIN_DOC_RE = re.compile(
+    r"业绩|業績|年报|年報|中报|中報|季报|季報|公告|财报|財報|上市|招股|港股|港交所|股份代号|股票代码"
+)
 
+# ---------------------------------------------------------------- 字段与入口
+# 题干在问「数值」的通用信号：出现这些词就要求答案里必须有数字。
+WANTS_NUMBER_RE = re.compile(
+    r"多少|几[个项条位次种家所张名]|金额|数量|总数|总额|占比|百分比|排名|第几|多大|多长|多高|多重|几年|几月"
+)
+# 题目在问「学历/学校/身份/年级」这类要落到具体值的字段。
+WANTS_IDENTITY_RE = re.compile(r"学历|就读|毕业|学校|大学|几年级|什么专业|身份|出生|籍贯")
+# 题干问主页字段/年龄/所在地 → 自动跟读账号主页入口。
+HOME_QUERY_RE = re.compile(r"主页|个人主页|账号主页|主页公开|主页显示|年龄|所在地|籍贯|简介|签名|IP属地")
+# 题干问更新/历史/日期/来源 → 自动跟读更新日志/历史记录入口。
+UPDATE_QUERY_RE = re.compile(r"更新|修改|修订|变更|历史|日志|记录|来源|日期|版本|何时|什么时候")
+# 指定来源题：题干点名了要去某官网/主页/频道/账号查（含 @handle）。
+SPECIFIED_SOURCE_RE = re.compile(
+    r"官网|官方网站|官方博客|官方账号|个人主页|主页|视频页|频道|博客|博主|大\s*V|"
+    r"账号|简介页|资料页",
+    re.I,
+)
+HANDLE_RE = re.compile(r"@([A-Za-z0-9_.]{3,})")
+
+
+# ---------------------------------------------------------------- 判断入口
 def wants_image(query: str) -> bool:
     """题干是否依赖图内信息（示意图/图表/截图…）。"""
     return bool(IMAGE_DEPENDENT_RE.search(query or ""))
@@ -54,6 +111,11 @@ def wants_extreme(query: str) -> bool:
     return bool(EXTREME_ITEM_RE.search(query or ""))
 
 
+def wants_domain(query: str) -> bool:
+    """题干是否在问「涉及什么领域」。"""
+    return bool(DOMAIN_QUERY_RE.search(query or ""))
+
+
 def wants_snapshot(query: str) -> bool:
     """题干是否「截止某日 + 时点快照字段」（回答数/粉丝/排名/累计…）。"""
     text = query or ""
@@ -61,3 +123,50 @@ def wants_snapshot(query: str) -> bool:
         return False
     rest = ASOF_Q_RE.sub(" ", text)
     return bool(SNAPSHOT_FIELD_RE.search(rest))
+
+
+def wants_finance(query: str) -> bool:
+    """题干是否在问某公司财报科目/披露公告。"""
+    text = query or ""
+    return bool(FIN_ITEM_RE.search(text) and FIN_DOC_RE.search(text))
+
+
+def wants_attribution(query: str) -> bool:
+    """题干是否在问最早提出者/首创者/原始出处。"""
+    return bool(ATTRIBUTION_Q_RE.search(query or ""))
+
+
+def wants_primary_doc(query: str) -> bool:
+    """题干是否点名了某机构博客/报告/公告里的内容。"""
+    return bool(PRIMARY_DOC_RE.search(query or ""))
+
+
+def wants_event_date(query: str) -> bool:
+    """题干是否要求区分通知发布日期与实际举行/举办日期。"""
+    return bool(EVENT_DATE_RE.search(query or ""))
+
+
+def wants_number(query: str) -> bool:
+    """题干是否在问数量/金额/比例等数值。"""
+    return bool(WANTS_NUMBER_RE.search(query or ""))
+
+
+def wants_identity(query: str) -> bool:
+    """题干是否在问学历/学校/身份类字段。"""
+    return bool(WANTS_IDENTITY_RE.search(query or ""))
+
+
+def wants_profile(query: str) -> bool:
+    """题干是否在问主页/年龄/所在地等个人资料字段。"""
+    return bool(HOME_QUERY_RE.search(query or ""))
+
+
+def wants_update(query: str) -> bool:
+    """题干是否在问更新/历史/日期/来源等需要跟读日志的字段。"""
+    return bool(UPDATE_QUERY_RE.search(query or ""))
+
+
+def wants_specified_source(query: str) -> bool:
+    """题干是否点名了官网/主页/频道/账号等指定来源。"""
+    text = query or ""
+    return bool(SPECIFIED_SOURCE_RE.search(text) or HANDLE_RE.search(text))

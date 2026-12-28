@@ -1162,8 +1162,105 @@ def _social_profile_block(text: str) -> str:
     return "【个人主页公开资料字段】\n" + "\n".join(picked[:9])
 
 
-def _prepend_blocks(text: str) -> str:
-    """在 focus 截取后的正文前补上结构化字段块（日期字段 / 主页资料 / 视频排序）。"""
+# ---------------------------------------------------------------- 结构化页面块
+# 设计原则：能从页面结构里直接读到的字段，由工具抽成【…】块交给模型，
+# 不靠问句侧写更多正则去猜（领域题尤其容易把「交通事故」当领域）。
+# 下面的块都只读页面原文标注或原文行，不生成新事实、不映射站点。
+_TOPIC_META_KEYS = ("article:section", "article:tag", "section", "category")
+_TOPIC_LABEL_RE = re.compile(
+    r"(?:所属)?(?:分类|栏目|频道|话题|标签|领域|行业|学科)\s*[：:]\s*([^\n]{2,48})"
+)
+_TOPIC_STOP_RE = re.compile(
+    r"https?://|首页|登录|注册|更多|全部|网站地图|备案|版权|无障碍|English", re.I
+)
+
+
+def _clean_topic(raw: str) -> str:
+    value = re.sub(r"\s+", " ", str(raw or "")).strip(" -|·,，;；。>»")
+    if not (2 <= len(value) <= 24):
+        return ""
+    if _TOPIC_STOP_RE.search(value) or re.search(r"[<>\"'{}]", value):
+        return ""
+    return value
+
+
+def _page_topics(markup: str = "", text: str = "") -> list[str]:
+    """从页面自身标注里抽「主题/栏目/分类」字段，给领域题一个结构化参考。
+
+    只读明确标注（meta article:section/tag、JSON-LD articleSection、
+    正文「分类：」这类标签），不猜主题、不映射站点；拿不到就返回空列表。
+    """
+    found: list[str] = []
+
+    def add(raw: str) -> None:
+        value = _clean_topic(raw)
+        if value and value not in found:
+            found.append(value)
+
+    if markup:
+        for tag in re.findall(r"<meta\b[^>]*>", markup, re.I):
+            key_match = re.search(r"(?:property|name)\s*=\s*[\"']([^\"']+)[\"']", tag, re.I)
+            if not key_match or key_match.group(1).strip().lower() not in _TOPIC_META_KEYS:
+                continue
+            content = re.search(r"content\s*=\s*[\"']([^\"']+)[\"']", tag, re.I)
+            if not content:
+                continue
+            for piece in re.split(r"[,，、|]+", content.group(1)):
+                add(piece)
+        for value in re.findall(r"\"articleSection\"\s*:\s*\"([^\"]{2,40})\"", markup):
+            add(value)
+    for match in _TOPIC_LABEL_RE.finditer(text or ""):
+        add(match.group(1)[:30])
+    return found[:4]
+
+
+def _topic_block(topics: list[str]) -> str:
+    if not topics:
+        return ""
+    return (
+        "【页面主题/分类（原站标注，仅供领域题参考：问「涉及什么领域」时取更上位的学科/行业大类，"
+        "不要照搬具体事件或地名）】\n" + " / ".join(topics)
+    )
+
+
+def _focus_hit_block(text: str, focus: str, limit: int = 6) -> str:
+    """把包含 focus 关键词的原文行逐行列出，作为结构化「命中行」清单。
+
+    长 PDF/公告里科目和数字挤在同一行，纯字符窗口可能把关键列截掉；
+    先给命中行清单，模型核对时不必自己在整页里重新定位。
+    """
+    keys = [key for key in expand_focus_terms(focus) if len(key) >= 2]
+    if not keys or not text:
+        return ""
+    hits: list[str] = []
+    seen: set[str] = set()
+    for line in text.split("\n"):
+        flat = " ".join(line.split())
+        if not (4 <= len(flat) <= 240):
+            continue
+        low = _to_simplified(flat).lower()
+        if not any(key in low for key in keys):
+            continue
+        marker = flat[:80]
+        if marker in seen:
+            continue
+        seen.add(marker)
+        hits.append(flat[:240])
+        if len(hits) >= limit:
+            break
+    if not hits:
+        return ""
+    return (
+        f"【focus 命中行（关键词：{' / '.join(keys[:4])}；逐行摘录原文，核对数字请对照上下文列）】\n"
+        + "\n".join(f"- {row}" for row in hits)
+    )
+
+
+def _prepend_blocks(text: str, topics: list[str] | None = None) -> str:
+    """在 focus 截取后的正文前补上结构化字段块（主题分类 / 日期字段 / 主页资料 / 视频排序）。"""
+    topic_block = _topic_block(topics if topics is not None else _page_topics("", text))
+    if topic_block and "【页面主题/分类" not in text:
+        text = topic_block + "\n" + text
     date_block = _key_date_lines(text)
     if date_block:
         # 只要还有某条日期字段没出现在正文最前面，就把整块补到开头（避免只有
@@ -2205,9 +2302,14 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
                 proxied["key_links"] = proxied.get("key_links") or _markdown_key_links(
                     raw_text, proxied.get("url") or url
                 )
+                full_text = raw_text
                 if focus:
                     raw_text = _focus_window(raw_text, focus, max(max_chars, 6000))
                 raw_text = _prepend_blocks(raw_text)
+                if focus:
+                    hit_block = _focus_hit_block(full_text, focus)
+                    if hit_block and "【focus 命中行" not in raw_text:
+                        raw_text = hit_block + "\n" + raw_text
                 proxied["chars"] = len(raw_text)
                 proxied["paragraphs"] = raw_text.count("\n") + 1
                 proxied["quality"] = _quality(len(raw_text), proxied["paragraphs"])
@@ -2219,9 +2321,14 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
             if scraped is not None:
                 _HOST_FAILS.pop(host, None)
                 scraped_text = scraped["text"]
+                full_text = scraped_text
                 if focus:
                     scraped_text = _focus_window(scraped_text, focus, max(max_chars, 6000))
                 scraped_text = _prepend_blocks(scraped_text)
+                if focus:
+                    hit_block = _focus_hit_block(full_text, focus)
+                    if hit_block and "【focus 命中行" not in scraped_text:
+                        scraped_text = hit_block + "\n" + scraped_text
                 scraped["chars"] = len(scraped_text)
                 scraped["paragraphs"] = scraped_text.count("\n") + 1
                 scraped["quality"] = _quality(len(scraped_text), scraped["paragraphs"])
@@ -2266,17 +2373,21 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
         pdf_text, focused = _pdf_text(raw, focus=focus, max_chars=max(max_chars, 6000))
         if pdf_text:
             name = parsed.path.rsplit("/", 1)[-1] or "document.pdf"
+            shown = focused or pdf_text
+            hit_block = _focus_hit_block(pdf_text, focus) if focus else ""
+            if hit_block:
+                shown = hit_block + "\n" + shown
             return {
                 "ok": True,
                 "url": response.url,
                 "status": response.status_code,
                 "content_type": "application/pdf",
                 "title": name,
-                "chars": len(focused or pdf_text),
-                "paragraphs": (focused or pdf_text).count("\n") + 1,
-                "quality": _quality(len(focused or pdf_text), (focused or pdf_text).count("\n") + 1),
+                "chars": len(shown),
+                "paragraphs": shown.count("\n") + 1,
+                "quality": _quality(len(shown), shown.count("\n") + 1),
                 "truncated": True,
-                "text": (focused or pdf_text)[:max_chars],
+                "text": shown[:max_chars],
                 "pdf_pages_text": len(pdf_text),
                 "elapsed_ms": int((time.perf_counter() - started) * 1000),
             }
@@ -2301,6 +2412,7 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
         }
 
     title = ""
+    topics: list[str] = []
     doc_links: list[dict] = []
     page_images: list[dict] = []
     key_links: list[dict] = []
@@ -2315,6 +2427,7 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
         elif "html" in content_type or "xml" in content_type or looks_html:
             markup = _decode_html(raw, response.encoding)
             title, text = _extract_html(markup)
+            topics = _page_topics(markup, text)
             doc_links = _doc_links(markup, response.url, focus)
             page_images = _page_images(markup, response.url, focus)
             key_links = _key_links(markup, response.url)
@@ -2368,6 +2481,7 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
 
     # 长文/大 CSV 的 focus 定位：之前只在代理/渲染兜底分支生效，正常抓到的
     # 116 万字 CSV 用 focus 仍只返回开头。这里统一在截断前按关键词收窄。
+    full_text = text
     focused_flag = False
     if focus and len(list_entries) < 3 and len(text) > max_chars:
         focused_text = _focus_window(text, focus, max(max_chars, 6000))
@@ -2375,7 +2489,12 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
             text = focused_text
             focused_flag = True
 
-    text = _prepend_blocks(text)
+    text = _prepend_blocks(text, topics)
+    # focus 命中行：结构化列出含关键词的原文行，长公告里科目与数字同行时尤其有用
+    if focus and focused_flag:
+        hit_block = _focus_hit_block(full_text, focus)
+        if hit_block and "【focus 命中行" not in text:
+            text = hit_block + "\n" + text
 
     total_chars = len(text)
     paragraphs = text.count("\n") + 1 if text else 0
@@ -2393,6 +2512,7 @@ def fetch(url: str, max_chars: int = 4000, timeout: float = 20.0, focus: str = "
         "quality": _quality(total_chars, paragraphs),
         "truncated": truncated,
         "text": visible,
+        "topics": topics,
         "doc_links": doc_links,
         "page_images": page_images,
         "key_links": key_links,

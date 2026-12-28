@@ -27,15 +27,15 @@ _DATE_RE = re.compile(r"(20\d{2})[-/年.](\d{1,2})")
 
 
 def _wants_extreme(query: str) -> bool:
-    return bool(_EXTREME_RE.search(query or ""))
+    return signals.wants_extreme(query)
 
 
 def _wants_image(query: str) -> bool:
-    return bool(_IMAGE_Q_RE.search(query or ""))
+    return signals.wants_image(query)
 
 
 def _wants_list(query: str) -> bool:
-    return bool(_LIST_Q_RE.search(query or ""))
+    return signals.wants_list(query)
 
 
 def _looks_like_list_page(page: dict) -> bool:
@@ -76,7 +76,7 @@ def _extreme_hint(query: str) -> str:
         "不要用账号简介或频道定位去猜领域。先按赞数/播放量/榜位找到那一条具体条目，"
         "打开它读正文，再回答题干问的字段；本页若只列条目，请抓其中排第一的那一条详情。"
     )
-    if "领域" in (query or ""):
+    if signals.wants_domain(query or ""):
         hint += (
             "\n领域口径：答案写上位学科/行业大类（2-6 字、简体），按该条目的主题/所属问题分类判断"
             "（如法院判决、侵权责任类内容→法律），不要按条目里的地点或场景词"

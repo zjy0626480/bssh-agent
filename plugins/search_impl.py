@@ -36,6 +36,8 @@ from urllib.parse import parse_qs, parse_qsl, urlencode, urlparse, urlsplit, url
 import requests
 from lxml import html as LH
 
+from core import signals
+
 USER_AGENT = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36 dsh-tui-agent/0.3"
@@ -277,15 +279,9 @@ def asof_stamp(query: str) -> str:
     return f"{year}年"
 
 
-# 快照型问题：题干带截止日，且问的是"某个时点的累计数/排名/占比"这类会随时间
-# 变动、必须取指定日期当时值的字段。只有这类题才需要"精确到日的历史快照"，
-# 普通事实题（某作品上映年份、某标准编号）不随时点变化，多日期变体纯属浪费额度。
-_SNAPSHOT_FIELD_RE = re.compile(
-    r"回答数|回答了|回答过|共计回答|回答问题|粉丝|关注者|关注数|获赞|赞同|点赞|"
-    r"收藏|关注量|阅读量|播放量|下载量|引用量|被引|排名|名次|上榜|榜单|"
-    r"第几|多少[个人条项部家]|总数|累计|总共|一共|共有|现有|已有|达到|"
-    r"用户数|会员数|注册数|发行量|销量|销量|人口|人数|数量"
-)
+# 快照型问题：问句形状判断统一来自 core.signals（与 agent / web_fetch 同一份）。
+# ASOF_RE 仍保留在上面，用于抽取具体年月日生成日期变体。
+_SNAPSHOT_FIELD_RE = signals.SNAPSHOT_FIELD_RE
 
 
 def wants_snapshot(query: str) -> bool:
@@ -294,12 +290,7 @@ def wants_snapshot(query: str) -> bool:
     纯问句形状判断，不含任何实体。只有这类题才会因"实时值 ≠ 指定日快照值"失分，
     才值得为它并行展开多个日期变体去碰存档页/统计页。
     """
-    found = ASOF_RE.search(query or "")
-    if not found:
-        return False
-    # 去掉时点脚手架后看字段词，避免"截至"本身被误判
-    rest = ASOF_RE.sub(" ", query or "")
-    return bool(_SNAPSHOT_FIELD_RE.search(rest))
+    return signals.wants_snapshot(query)
 
 
 def asof_date_variants(query: str, span: int = 1) -> list[str]:
@@ -464,54 +455,34 @@ def expand_queries(query: str) -> list[str]:
     return variants[:3]
 
 
-# 列表统计题：搜索摘要永远只能看到一两条，必须找到列表/归档页并按日期逐条数。
-# 只按问句形状触发，不含站点名或答案。
-_LIST_TASK_RE = re.compile(
-    r"统计|共\s*\d*\s*多少条|多少条|哪些.*通知|列出|列表|目录下|发布.*期间|"
-    r"互动榜|榜单|排行榜|排名第一|粉丝榜",
-    re.I,
-)
-# 图内数据题：数字/标注只在图片里，正文抓取再多次也读不到，必须走看图工具。
-_IMAGE_TASK_RE = re.compile(
-    r"示意图|折线图|曲线图|柱状图|图表|图中|图上|图片中|截图|插图|图中.*数据|图像",
-    re.I,
-)
+# 列表统计题 / 图内数据题 / 极值定位题：问句形状信号统一来自 core.signals，
+# 检索层不再维护自己的正则副本，避免与 agent / web_fetch 的判断漂移。
+_LIST_TASK_RE = signals.LIST_DEPENDENT_RE
+_IMAGE_TASK_RE = signals.IMAGE_DEPENDENT_RE
+_EXTREME_ITEM_RE = signals.EXTREME_ITEM_RE
 
 
 def _wants_list_task(query: str) -> bool:
-    return bool(_LIST_TASK_RE.search(query or ""))
+    return signals.wants_list(query)
 
 
 def _wants_image_task(query: str) -> bool:
-    return bool(_IMAGE_TASK_RE.search(query or ""))
-
-
-# 极值定位题：问「获赞最高/播放量最高的那条是什么领域」，答案来自单条极值条目，
-# 不是列表计数。和「共多少条」的计数题不同，要打开具体条目看内容再判断。
-_EXTREME_ITEM_RE = re.compile(
-    r"获赞最高|点赞最多|播放量最高|播放最多|观看最多|热度最高|最受欢迎|"
-    r"最高赞|最多赞|赞最多|排名第一的(?:回答|视频|作品|帖子)",
-    re.I,
-)
+    return signals.wants_image(query)
 
 
 def _wants_extreme_item(query: str) -> bool:
-    return bool(_EXTREME_ITEM_RE.search(query or ""))
+    return signals.wants_extreme(query)
 
 
 # 指定来源题：题干点名了要去某个官网/主页/频道/账号查，而不是问一个泛事实。
 # 这类题的通用搜索很容易被同名品牌、百科、二手报道带偏，必须做站内定向。
-# 只按问句形状识别，不含任何站点名、平台名或题目实体。
-_SPECIFIED_SOURCE_RE = re.compile(
-    r"官网|官方网站|官方博客|官方账号|个人主页|主页|视频页|频道|博客|博主|大\s*V|"
-    r"账号|简介页|资料页",
-    re.I,
-)
-_HANDLE_RE = re.compile(r"@([A-Za-z0-9_.]{3,})")
+# 问句形状判断统一来自 core.signals（与 agent / web_fetch 同一份）。
+_SPECIFIED_SOURCE_RE = signals.SPECIFIED_SOURCE_RE
+_HANDLE_RE = signals.HANDLE_RE
 
 
 def _wants_specified_source(query: str) -> bool:
-    return bool(_SPECIFIED_SOURCE_RE.search(query or "")) or bool(_HANDLE_RE.search(query or ""))
+    return signals.wants_specified_source(query)
 
 
 def plan_directions(query: str, original: str = "") -> list[tuple[str, str]]:

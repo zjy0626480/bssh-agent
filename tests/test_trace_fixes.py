@@ -870,14 +870,31 @@ check(
 # ---------------------------------------------------------------- 9. agent 设计原则回归
 # 9.1 题干形态信号单源：agent / web_fetch 共用 core.signals，避免两层判断漂移
 from core import signals as signals_mod  # noqa: E402
+from plugins import search_impl as search_impl_mod  # noqa: E402
 from plugins import web_search as web_search_mod  # noqa: E402
 
 check(
-    "题干形态信号 agent 与 web_fetch 共用同一份定义",
+    "题干形态信号 agent / web_fetch / search_impl 共用同一份定义",
     agent_mod._IMAGE_DEPENDENT_RE is signals_mod.IMAGE_DEPENDENT_RE
     and web_fetch_mod._IMAGE_Q_RE is signals_mod.IMAGE_DEPENDENT_RE
     and agent_mod._LIST_DEPENDENT_RE is web_fetch_mod._LIST_Q_RE
-    and agent_mod._EXTREME_ITEM_RE is web_fetch_mod._EXTREME_RE,
+    and agent_mod._EXTREME_ITEM_RE is web_fetch_mod._EXTREME_RE
+    and search_impl_mod._IMAGE_TASK_RE is signals_mod.IMAGE_DEPENDENT_RE
+    and search_impl_mod._LIST_TASK_RE is signals_mod.LIST_DEPENDENT_RE
+    and search_impl_mod._EXTREME_ITEM_RE is signals_mod.EXTREME_ITEM_RE
+    and search_impl_mod._SPECIFIED_SOURCE_RE is signals_mod.SPECIFIED_SOURCE_RE,
+    "",
+)
+check(
+    "领域 / 财报 / 溯源等问句形状也单源到 core.signals",
+    index._DOMAIN_QUERY_RE is signals_mod.DOMAIN_QUERY_RE
+    and agent_mod._FIN_ITEM_RE is signals_mod.FIN_ITEM_RE
+    and agent_mod._FIN_DOC_RE is signals_mod.FIN_DOC_RE
+    and agent_mod._ATTRIBUTION_Q_RE is signals_mod.ATTRIBUTION_Q_RE
+    and agent_mod._WANTS_NUMBER_RE is signals_mod.WANTS_NUMBER_RE
+    and signals_mod.wants_finance("某公司 2026 年中期业绩 营业收入是多少")
+    and signals_mod.wants_domain("该视频涉及什么领域")
+    and signals_mod.wants_specified_source("频道 @demo 主页"),
     "",
 )
 
@@ -1228,6 +1245,119 @@ check(
     int(_cfg.get("agent", {}).get("history_chars") or 0) == 30000
     and int(_cfg.get("llm", {}).get("max_retries") or 0) == 1,
     f"{_cfg.get('agent', {}).get('history_chars')} / {_cfg.get('llm', {}).get('max_retries')}",
+)
+
+# 9.10 提示词单源组装 + 渐进披露注入
+from core import prompts as prompts_mod  # noqa: E402
+
+_static_block = prompts_mod._numbered(prompts_mod.STATIC_RULES)
+check(
+    "DEFAULT 与 BENCH 共享同一份静态规则与输出约束",
+    _static_block in agent_mod.DEFAULT_SYSTEM
+    and _static_block in headless_mod.BENCH_SYSTEM_PROMPT
+    and prompts_mod.OUTPUT_RULES in agent_mod.DEFAULT_SYSTEM
+    and prompts_mod.OUTPUT_RULES in headless_mod.BENCH_SYSTEM_PROMPT
+    and len(agent_mod.DEFAULT_SYSTEM) < 2600
+    and len(headless_mod.BENCH_SYSTEM_PROMPT) < 3000,
+    f"{len(agent_mod.DEFAULT_SYSTEM)} / {len(headless_mod.BENCH_SYSTEM_PROMPT)}",
+)
+check(
+    "专项口径不常驻系统提示，按题干形态由 query_hints 注入",
+    "财务科目" not in agent_mod.DEFAULT_SYSTEM
+    and "本题专项口径" not in agent_mod.DEFAULT_SYSTEM
+    and "本题专项口径" in prompts_mod.query_hints("某公司 2026 年中期业绩 营业收入是多少")
+    and "财务科目" in prompts_mod.query_hints("某公司 2026 年中期业绩 营业收入是多少")
+    and prompts_mod.query_hints("某电影是哪年上映的") == "",
+    "",
+)
+
+
+class _NoopRegistry:
+    def schemas(self):
+        return []
+
+    def names(self):
+        return []
+
+    def run_hook(self, name, payload):
+        return payload
+
+    def call(self, name, args, context):
+        return ToolResult(ok=False, error="无工具")
+
+
+_hint_snapshots: list[list[dict]] = []
+
+
+def _fake_hint_chat(config, messages, tools=None, model=None, **kwargs):
+    _hint_snapshots.append([dict(m) for m in messages])
+    return agent_mod.llm.Reply(ok=True, text="完", model="fake")
+
+
+try:
+    agent_mod.llm.chat = _fake_hint_chat
+    _hres = agent_mod.Agent({"agent": {"max_rounds": 1, "max_tool_calls": 1}}, _NoopRegistry()).ask(
+        "某公司 2026 年中期业绩 营业收入是多少", deadline_s=60
+    )
+finally:
+    agent_mod.llm.chat = _orig_chat
+_first_user_msg = next(
+    (
+        m.get("content")
+        for m in (_hint_snapshots[0] if _hint_snapshots else [])
+        if m.get("role") == "user"
+    ),
+    "",
+)
+check(
+    "题干命中的专项口径随首条用户消息注入",
+    isinstance(_first_user_msg, str)
+    and "本题专项口径" in _first_user_msg
+    and "财务科目" in _first_user_msg
+    and int(((_hres.get("trace") or {}).get("counters") or {}).get("query_hints") or 0) > 0,
+    str(_first_user_msg)[:80],
+)
+
+# 9.11 结构化工具输出：页面主题/分类块、focus 命中行块
+_topic_html = (
+    '<meta property="article:section" content="科技">'
+    '<meta name="article:tag" content="互联网, 人工智能">'
+)
+_topics = fetch_impl._page_topics(_topic_html, "分类：数码\n正文内容")
+check(
+    "页面主题分类从原站标注结构化抽取",
+    "科技" in _topics and "人工智能" in _topics and "数码" in _topics,
+    str(_topics),
+)
+_topic_block = fetch_impl._topic_block(["科技"])
+check(
+    "主题分类块提示按上位领域取词",
+    "【页面主题/分类" in _topic_block and "上位" in _topic_block,
+    _topic_block[:60],
+)
+_prep_topics = fetch_impl._prepend_blocks("正文内容", ["科技"])
+_prep_topics_twice = fetch_impl._prepend_blocks(_prep_topics, ["科技"])
+check(
+    "主题分类块前置到正文且重复前置幂等",
+    _prep_topics.startswith("【页面主题/分类")
+    and _prep_topics_twice.count("【页面主题/分类") == 1,
+    _prep_topics[:80],
+)
+
+_pdf_like = (
+    "封面\n本集团截至二零二六年六月三十日止六个月\n"
+    "Listing expenses 1,234\n其他行政开支 567\nTotal 1,801"
+)
+_focus_hits = fetch_impl._focus_hit_block(_pdf_like, "上市开支")
+check(
+    "focus 命中行结构化列出关键词所在原文行（含英文同义词）",
+    "【focus 命中行" in _focus_hits and "Listing expenses 1,234" in _focus_hits,
+    _focus_hits[:120],
+)
+check(
+    "focus 无命中时返回空块",
+    fetch_impl._focus_hit_block("完全无关的段落", "上市开支") == "",
+    "",
 )
 
 

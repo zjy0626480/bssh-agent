@@ -21,6 +21,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))
 
+import importlib
+
 results: list[tuple[str, bool, str]] = []
 
 
@@ -42,24 +44,27 @@ QUESTION_TOKENS = (
 # 具体站点路径（站点级适配属于数据表，不能出现在给模型看的提示词里）
 SITE_TOKENS = ("zhihu.com/people", "baike.baidu.com/item", "whc.unesco.org", "hkexnews")
 
-PROMPT_SOURCES = {
-    "core/agent.py": ("DEFAULT_SYSTEM", "SYNTH_SYSTEM", "GAP_SYSTEM", "PLAN_SYSTEM"),
-    "bench/headless.py": ("BENCH_SYSTEM_PROMPT",),
+# 直接校验运行时组装出来的最终提示词：共享片段或 query_hints 的改动会立刻反映到这里，
+# 不再靠正则去源码里抠三引号字面量（改成片段组装后会抠不到、检查变空转）。
+agent_mod = importlib.import_module("core.agent")
+headless_mod = importlib.import_module("bench.headless")
+prompts_mod = importlib.import_module("core.prompts")
+
+_bench_probe = (
+    "某公司 2026 年中期业绩 营业收入 费用是多少？截至 2026 年 12 月 9 日粉丝数多少？"
+    "最早提出者是谁？官网主页更新日志是什么？获赞最高的回答涉及什么领域？"
+    "共多少条列表通知？某机构报告中写的比例是多少？图中数据是多少？"
+)
+ALL_PROMPTS = {
+    "DEFAULT_SYSTEM": agent_mod.DEFAULT_SYSTEM,
+    "SYNTH_SYSTEM": agent_mod.SYNTH_SYSTEM,
+    "GAP_SYSTEM": agent_mod.GAP_SYSTEM,
+    "PLAN_SYSTEM": agent_mod.PLAN_SYSTEM,
+    "BENCH_SYSTEM_PROMPT": headless_mod.BENCH_SYSTEM_PROMPT,
+    "QUERY_HINTS": prompts_mod.query_hints(_bench_probe),
 }
+prompts = "\n".join(ALL_PROMPTS.values())
 
-
-def extract_prompt(rel: str, names: tuple[str, ...]) -> str:
-    """把指定文件里几个提示词常量的正文拼起来。"""
-    text = read(rel)
-    chunks: list[str] = []
-    for name in names:
-        found = re.search(rf"^{name}\s*=\s*\"\"\"(.*?)\"\"\"", text, re.S | re.M)
-        if found:
-            chunks.append(found.group(1))
-    return "\n".join(chunks)
-
-
-prompts = "\n".join(extract_prompt(rel, names) for rel, names in PROMPT_SOURCES.items())
 hit_question = [token for token in QUESTION_TOKENS if token in prompts]
 check("提示词不含具体题目实体", not hit_question, f"命中：{hit_question}")
 
@@ -69,6 +74,32 @@ check("提示词不含具体站点路径", not hit_site, f"命中：{hit_site}")
 # 提示词里出现具体 URL 也说明写死了路径
 urls = re.findall(r"https?://[^\s\"'）)]+", prompts)
 check("提示词不含具体 URL", not urls, f"命中：{urls[:3]}")
+
+
+# ---------------------------------------------------------------- 1b. 提示词单源与渐进披露
+_shared_static = prompts_mod._numbered(prompts_mod.STATIC_RULES)
+check(
+    "默认与评测提示共享同一份静态规则",
+    agent_mod.DEFAULT_SYSTEM == prompts_mod.DEFAULT_SYSTEM
+    and headless_mod.BENCH_SYSTEM_PROMPT == prompts_mod.BENCH_SYSTEM_PROMPT
+    and _shared_static in agent_mod.DEFAULT_SYSTEM
+    and _shared_static in headless_mod.BENCH_SYSTEM_PROMPT,
+    "组装结果不一致",
+)
+check(
+    "专项口径命中才注入（渐进披露）",
+    prompts_mod.query_hints("某电影是哪年上映的") == ""
+    and prompts_mod.query_hints("也许") == ""
+    and "财务科目" in prompts_mod.query_hints("某公司 2026 年中期业绩 营业收入是多少")
+    and "主页公开标注" not in prompts_mod.query_hints("某公司 2026 年中期业绩 营业收入是多少")
+    and "个人主页公开资料字段" in prompts_mod.query_hints("某账号主页公开标注的所在地是哪里"),
+    "query_hints 触发范围不对",
+)
+_dup_lines = []
+for _label, _text in ALL_PROMPTS.items():
+    _lines = [line.strip() for line in _text.splitlines() if len(line.strip()) >= 30]
+    _dup_lines += [f"{_label}:{line[:24]}" for line in set(_lines) if _lines.count(line) > 1]
+check("提示词内没有重复长行", not _dup_lines, f"重复：{_dup_lines[:3]}")
 
 # ---------------------------------------------------------------- 2. 检索层无领域站点映射
 search_src = read("plugins/search_impl.py")
@@ -91,6 +122,8 @@ CODE_FILES = [
     "core/llm.py",
     "core/pipeline.py",
     "core/ground.py",
+    "core/prompts.py",
+    "core/signals.py",
     "plugins/search_impl.py",
     "plugins/fetch_impl.py",
     "plugins/web_fetch.py",

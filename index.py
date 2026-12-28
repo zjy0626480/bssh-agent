@@ -18,6 +18,7 @@ import re
 from typing import Any
 
 from core import config as _config
+from core import signals
 from core.agent import Agent
 from core.pipeline import build_answer, build_digest, collect_sources, extract_short_answer, run_research
 from core.registry import Registry
@@ -250,9 +251,8 @@ _PCT_QUERY_RE = re.compile(r"多少比例|比例[^，。？?]{0,6}多少|百分�
 _PCT_VALUE_RE = re.compile(r"\d+(?:\.\d+)?\s*%")
 _EXPLANATORY_PAREN_RE = re.compile(r"[（(]([^（）()]*)[)）]")
 _LABEL_COLON_RE = re.compile(r"^([^：:]{1,24})[：:]\s*(.+)$")
-_DOMAIN_QUERY_RE = re.compile(
-    r"(?:什么|哪个|哪一|哪些|何种)领域|涉及.{0,8}领域|属于.{0,8}领域|领域(?:是|为)?(?:什么|哪)"
-)
+# 题干形态信号统一来自 core.signals（与 agent / 工具层同一份判断）
+_DOMAIN_QUERY_RE = signals.DOMAIN_QUERY_RE
 
 # 领域答案统一简体（题库用简体提问，源页面常是繁体/港台媒体）。
 # 优先用 zhconv；缺失时用常用繁体字兜底表，不影响未登记字符。
@@ -377,7 +377,7 @@ def _tighten_answer(query: str, text: str) -> str:
             "",
             part,
         )
-        if len(parts) == 1 and _DOMAIN_QUERY_RE.search(query or ""):
+        if len(parts) == 1 and signals.wants_domain(query or ""):
             part = _tighten_domain(part)
         part = part.strip(" ，,。；;")
         if part:
