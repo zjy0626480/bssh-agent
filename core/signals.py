@@ -94,8 +94,47 @@ SPECIFIED_SOURCE_RE = re.compile(
 )
 HANDLE_RE = re.compile(r"@([A-Za-z0-9_.]{3,})")
 
+# ---------------------------------------------------------------- 长答案形态
+# 输出整张表格 / 完整清单的题型：答案本身是一张 Markdown 表或多行枚举，
+# 不能压成一句 80 字结论，也不能按分号/换行重排（那样会把表格挤成一行）。
+TABLE_OUTPUT_RE = re.compile(
+    r"表格|表格式|列成表|markdown\s*table|table\s*(?:format|with\s+columns)|"
+    r"one\s+markdown\s+table|columns?,?\s*in\s+order|列名|一整个\s*markdown|"
+    r"markdown\s*表格|以.{0,20}表格",
+    re.I,
+)
+LIST_OUTPUT_RE = re.compile(
+    r"列出|列举|罗列|逐一列出|全量列出|"
+    r"\blist\s+(?:these|those|the|all|every)\b|\blist\s+all\b|"
+    r"\bfor each\b|\bin descending order\b|\balphabetically\b|"
+    r"所有.{0,8}(?:名单|列表|项目|条目|公司|单位)",
+    re.I,
+)
+# 题干带了明确的结构化输出要求（表头/列名/代码块/一整个表格）。
+STRUCTURED_OUTPUT_RE = re.compile(
+    r"表格|一整个\s*markdown|output\s+format\s+is|输出格式为|```|"
+    r"columns?,?\s*in\s+order|列名",
+    re.I,
+)
+
 
 # ---------------------------------------------------------------- 判断入口
+def wants_table(query: str) -> bool:
+    """题干是否要求输出 Markdown 表格。"""
+    return bool(TABLE_OUTPUT_RE.search(query or ""))
+
+
+def wants_long_answer(query: str) -> bool:
+    """答案是否为整张表格 / 完整清单（需保留多行格式，不能压成一句短答）。"""
+    text = query or ""
+    if TABLE_OUTPUT_RE.search(text):
+        return True
+    if LIST_OUTPUT_RE.search(text) and STRUCTURED_OUTPUT_RE.search(text):
+        return True
+    # 英文长题干里要求逐一列出一串结果（如 "List these ... in descending order"）
+    return bool(LIST_OUTPUT_RE.search(text) and len(text) > 160)
+
+
 def wants_image(query: str) -> bool:
     """题干是否依赖图内信息（示意图/图表/截图…）。"""
     return bool(IMAGE_DEPENDENT_RE.search(query or ""))

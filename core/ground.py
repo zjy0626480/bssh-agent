@@ -84,6 +84,17 @@ def _drop_clause(text: str, needle: str) -> str:
     return text
 
 
+def _looks_structured(text: str) -> bool:
+    """Markdown 表格/代码块/多行清单：只记录问题，不改写原文结构。"""
+    raw = text or ""
+    if "```" in raw:
+        return True
+    rows = sum(
+        1 for line in raw.splitlines() if line.strip().startswith("|") and line.count("|") >= 2
+    )
+    return rows >= 2
+
+
 def check(answer: str, material: str, query: str = "") -> tuple[str, list[str]]:
     """返回 (校验后的答案, 发现的问题列表)。没有问题的时候答案原样返回。"""
     issues: list[str] = []
@@ -91,16 +102,19 @@ def check(answer: str, material: str, query: str = "") -> tuple[str, list[str]]:
     if not text or not material:
         return text, issues
 
+    structured = _looks_structured(text)
     blob = _norm(material)
     query_blob = _norm(query)
 
     # 1) 学历层次：材料没写的层次词，降级为「在读」而不是换一个层次
     for word in DEGREE_WORDS:
         if word in text and word not in blob and word not in query_blob:
+            issues.append(f"学历层次「{word}」材料未出现，已降级")
+            if structured:
+                continue
             text = text.replace(f"{word}在读", "在读").replace(f"{word}学历", "在读学历")
             if word in text:
                 text = text.replace(word, "")
-            issues.append(f"学历层次「{word}」材料未出现，已降级")
 
     # 2) 学校名：材料里没有的整块剔除，宁缺毋滥
     for raw_name in SCHOOL_RE.findall(text):
@@ -108,6 +122,9 @@ def check(answer: str, material: str, query: str = "") -> tuple[str, list[str]]:
         if len(name) < 4 or name in query_blob:
             continue
         if _norm(name) in blob:
+            continue
+        if structured:
+            issues.append(f"学校名「{name}」材料未出现")
             continue
         cleaned = _drop_clause(text, name)
         if cleaned.strip():
@@ -123,5 +140,10 @@ def check(answer: str, material: str, query: str = "") -> tuple[str, list[str]]:
 
     text = re.sub(r"[；;]\s*([；;。])", r"\1", text)
     text = re.sub(r"[，,]\s*([。；;])", r"\1", text)
-    text = " ".join(text.split()).strip(" ；;，,")
+    if structured:
+        # 保留换行与表格行结构，只清掉行尾空白
+        lines = [line.rstrip() for line in text.splitlines()]
+        text = "\n".join(lines).strip()
+    else:
+        text = " ".join(text.split()).strip(" ；;，,")
     return text, issues

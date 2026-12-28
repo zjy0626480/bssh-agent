@@ -1361,6 +1361,90 @@ check(
 )
 
 
+# 9.12 长答案形态（Markdown 表格 / 完整清单）不再被短答化破坏
+from core import prompts as prompts_mod  # noqa: E402
+
+_table_q = "请以一整个Markdown表格的格式输出整理后的数据，列名依次为公司名称、股票代码、上市日期。"
+_table_sample = (
+    "```markdown\n"
+    "| 公司名称 | 股票代码 |\n"
+    "|---|---|\n"
+    "| 甲公司 | 600001 |\n"
+    "| 乙公司 | 600002 |\n"
+    "```"
+)
+check("表格题识别为长答案题型", signals_mod.wants_long_answer(_table_q))
+check(
+    "普通短问题不误判为长答案",
+    not signals_mod.wants_long_answer("2024 年某公司营收是多少？"),
+)
+check(
+    "英文 markdown table 题识别为长答案",
+    signals_mod.wants_long_answer(
+        "Please output the data in one markdown table. The table's columns, in order, are: A, B."
+    ),
+)
+check(
+    "_tighten_answer 保留表格换行与结构",
+    index._tighten_answer(_table_q, _table_sample) == _table_sample,
+    index._tighten_answer(_table_q, _table_sample)[:80],
+)
+check("_looks_structured_output 识别代码块/表格", index._looks_structured_output(_table_sample))
+
+_g_text, _g_issues = agent_mod.ground.check(
+    _table_sample, "甲公司 600001 乙公司 600002 公司名称 股票代码", _table_q
+)
+check(
+    "ground.check 不改写表格结构",
+    _g_text == _table_sample and _g_text.count("\n") >= 3,
+    _g_text[:100],
+)
+
+_long_res = {
+    "answer": {"text": _table_sample},
+    "short_answer": "markdown | 公司名称 | 股票代码 |",
+}
+check(
+    "表格题 pick_final_answer 交完整长答案",
+    headless_mod.pick_final_answer(_long_res, _table_q) == _table_sample,
+    headless_mod.pick_final_answer(_long_res, _table_q)[:60],
+)
+check(
+    "短答题 pick_final_answer 仍用 short_answer",
+    headless_mod.pick_final_answer(
+        {"answer": {"text": "答案较长；含说明"}, "short_answer": "短答"}, "某指标是多少？"
+    )
+    == "短答",
+)
+check("表格题专项口径随题干注入", "表格/清单口径" in prompts_mod.query_hints(_table_q))
+check("汇总附注含长答案口径", "长答案口径" in agent_mod._synth_notes(_table_q))
+
+_cap: dict = {}
+
+
+def _fake_long_chat(config, messages, **kwargs):
+    _cap["system"] = messages[0]["content"]
+    _cap["max_tokens"] = kwargs.get("max_tokens")
+    return agent_mod.llm.Reply(ok=True, text=_table_sample, model="fake")
+
+
+_orig_chat_for_long = agent_mod.llm.chat
+agent_mod.llm.chat = _fake_long_chat
+try:
+    _out_long = agent_mod.synth_answer(
+        {"llm": {}}, _table_q, ["[web_search] 材料"], max_tokens=3600
+    )
+finally:
+    agent_mod.llm.chat = _orig_chat_for_long
+check(
+    "synth_answer 长答案模式切换口径并传 max_tokens",
+    _out_long == _table_sample
+    and _cap.get("system") == prompts_mod.SYNTH_LONG_SYSTEM
+    and _cap.get("max_tokens") == 3600,
+    str(_cap.get("max_tokens")),
+)
+
+
 # ---------------------------------------------------------------- 汇总
 passed = sum(1 for _name, ok, _detail in results if ok)
 for name, ok, detail in results:

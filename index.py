@@ -301,6 +301,21 @@ def _tighten_domain(text: str) -> str:
     return body
 
 
+def _looks_structured_output(text: str) -> bool:
+    """答案已经是 Markdown 表格/代码块/多行清单：保持原样，不做分号化收敛。"""
+    raw = (text or "").strip()
+    if "```" in raw:
+        return True
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    table_rows = sum(
+        1 for line in lines if line.startswith("|") and line.count("|") >= 2
+    )
+    if table_rows >= 2:
+        return True
+    bullets = sum(1 for line in lines if re.match(r"^(?:[-*+]|\d+[.)、])\s+", line))
+    return len(lines) >= 4 and bullets >= 3
+
+
 def _tighten_answer(query: str, text: str) -> str:
     """把已生成结论收敛成「只含字段值」的短答，降低机器判分的格式损失。
 
@@ -309,10 +324,13 @@ def _tighten_answer(query: str, text: str) -> str:
     - 去掉不含数字的说明性括注（如「法律领域（……）」→「法律领域」）；
     - 去掉「第一作者：」「所在地：」这类字段标签前缀；
     - 「112 和 96」→「112、96」，「1 号和 3 号」→「1号和3号」。
+    表格/代码块/多行清单本身是输出格式的一部分，直接原样保留。
     """
     raw = (text or "").strip()
     if not raw:
         return ""
+    if _looks_structured_output(raw):
+        return raw
     raw = raw.replace("**", "")
     if _PCT_QUERY_RE.search(query or ""):
         pcts = _PCT_VALUE_RE.findall(raw)
@@ -436,8 +454,10 @@ def run_agent(
         text = seed.strip()
         degraded = True
     text = _normalize_units(query, text)
-    text = _tighten_answer(query, text)
-    short = extract_short_answer(text)
+    long_output = signals.wants_long_answer(query)
+    if not long_output and not _looks_structured_output(text):
+        text = _tighten_answer(query, text)
+    short = text if long_output else extract_short_answer(text)
     strict = _format_compliance(query, short or text)
     if strict:
         short = strict

@@ -274,6 +274,8 @@ def synth_answer(
     content_builder=None,
     timeout: float = 60.0,
     extra: str = "",
+    max_tokens: int | None = None,
+    material_limit: int = 9000,
 ) -> str:
     """把收集到的材料压成最终一句答案（温度 0，尽量确定）。
 
@@ -284,7 +286,11 @@ def synth_answer(
     images/content_builder：把题干图片一并带给汇总模型，让它自己再看一眼。
     extra：程序侧的核对提示（例如"答案里的数字在材料里找不到"）。
     """
-    material = compose_material(evidence) or "（没有抓到任何材料）"
+    long_output = signals.wants_long_answer(query)
+    if long_output:
+        # 表格/清单题往往横跨多个实体、多列字段，证据窗口需要比短答题更宽
+        material_limit = max(material_limit, 15000)
+    material = compose_material(evidence, limit=material_limit) or "（没有抓到任何材料）"
     user_text = f"题干：{query}\n\n材料：\n{material}"
     if extra:
         user_text += f"\n\n{extra}"
@@ -300,16 +306,21 @@ def synth_answer(
             content = content_builder(user_text, list(images))
         except Exception:
             content = user_text
+    system = prompts.SYNTH_LONG_SYSTEM if signals.wants_long_answer(query) else SYNTH_SYSTEM
     messages = [
-        {"role": "system", "content": SYNTH_SYSTEM},
+        {"role": "system", "content": system},
         {"role": "user", "content": content},
     ]
-    reply = llm.chat(config, messages, temperature=0.0, timeout=timeout)
+    reply = llm.chat(
+        config, messages, temperature=0.0, timeout=timeout, max_tokens=max_tokens
+    )
     # 平台下发的模型若不支持图片输入，带图 content 会直接报错；退回纯文本再汇总一次，
     # 不能因为汇总带图把已经抓到的材料整份丢掉。
     if not reply.ok and not isinstance(content, str):
         messages[1]["content"] = user_text
-        reply = llm.chat(config, messages, temperature=0.0, timeout=timeout)
+        reply = llm.chat(
+            config, messages, temperature=0.0, timeout=timeout, max_tokens=max_tokens
+        )
     return (reply.text or "").strip() if reply.ok else ""
 
 
@@ -585,6 +596,8 @@ def _synth_notes(query: str) -> str:
             "带明确日期标注的旧快照/统计值优先于没有日期的当前页面值。"
             "题干给出的具体日（含日）比只到月/年的口径更精确，不要用它去覆盖成整月或今年的实时数。"
         )
+    if signals.wants_long_answer(text):
+        notes.append(f"【长答案口径】{prompts.LONG_OUTPUT_RULE}")
     return "\n".join(notes)
 
 
@@ -746,6 +759,7 @@ class Agent:
         images: list[str],
         remaining: float | None,
         extra: str = "",
+        max_tokens: int | None = None,
     ) -> str:
         """统一入口：带初稿、带图、按剩余预算给超时。"""
         timeout = 60.0
@@ -760,6 +774,7 @@ class Agent:
             content_builder=self._image_content if images else None,
             timeout=timeout,
             extra=extra,
+            max_tokens=max_tokens,
         )
 
     def ask(
@@ -779,6 +794,9 @@ class Agent:
 
         # 渐进披露：题型专项口径按题干形态随题注入（只在命中时出现，不常驻系统提示词）。
         content = query
+        long_output = signals.wants_long_answer(query)
+        # 整张表格/完整清单题需要更大的输出上限，避免 1200/3000 token 把长表截断
+        synth_max_tokens = 3600 if long_output else None
         hints = prompts.query_hints(query)
         if hints:
             content = f"{query}\n\n{hints}"
@@ -1270,7 +1288,15 @@ class Agent:
         remain = (deadline - time.monotonic()) if deadline else None
         synth_notes = _synth_notes(query)
         final_text = (
-            self._synth(query, evidence, own_answer, context.images, remain, extra=synth_notes)
+            self._synth(
+                query,
+                evidence,
+                own_answer,
+                context.images,
+                remain,
+                extra=synth_notes,
+                max_tokens=synth_max_tokens,
+            )
             if evidence
             else ""
         )
@@ -1286,6 +1312,7 @@ class Agent:
                     context.images,
                     min(remain, 20.0) if remain is not None else 20.0,
                     extra=synth_notes,
+                    max_tokens=synth_max_tokens,
                 )
             except Exception:
                 final_text = ""
@@ -1317,7 +1344,8 @@ class Agent:
                         sources.extend(found)
                         remain = (deadline - time.monotonic()) if deadline else None
                         retry = self._synth(
-                            query, evidence, own_answer, context.images, remain, extra=synth_notes
+                            query, evidence, own_answer, context.images, remain,
+                            extra=synth_notes, max_tokens=synth_max_tokens
                         )
                         if retry:
                             retry, _ = ground.check(retry, _verify_material(evidence), query)
@@ -1342,7 +1370,8 @@ class Agent:
                 remain = (deadline - time.monotonic()) if deadline else None
                 combined = f"{synth_notes}\n{note}".strip() if synth_notes else note
                 retry = self._synth(
-                    query, evidence, own_answer, context.images, remain, extra=combined
+                    query, evidence, own_answer, context.images, remain,
+                    extra=combined, max_tokens=synth_max_tokens
                 )
                 if retry:
                     retry, _ = ground.check(retry, material_all, query)
@@ -1379,7 +1408,8 @@ class Agent:
                 sources.extend(found)
                 remain = (deadline - time.monotonic()) if deadline else None
                 retry = self._synth(
-                    query, evidence, own_answer, context.images, remain, extra=synth_notes
+                    query, evidence, own_answer, context.images, remain,
+                    extra=synth_notes, max_tokens=synth_max_tokens
                 )
                 if retry:
                     retry, _ = ground.check(retry, _verify_material(evidence), query)

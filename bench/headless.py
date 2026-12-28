@@ -82,13 +82,29 @@ def parse_args(argv: list[str]) -> tuple[str, str, str]:
     return baseurl, key, prompt
 
 
-def pick_final_answer(result: dict) -> str:
-    """accuracy@1 只看一句结论：优先 short_answer，其次从长答案里抽首句。"""
+def pick_final_answer(result: dict, prompt: str = "") -> str:
+    """accuracy@1 默认只看一句结论；但表格/清单题必须交完整多行答案。
+
+    - 题干明确要求 Markdown 表格 / 完整清单（signals.wants_long_answer）时，
+      直接返回长答案原文，保留换行与表格结构；
+    - 其它题优先 short_answer，其次从长答案里抽首句。
+    """
+    answer_obj = result.get("answer")
+    raw = (
+        (answer_obj if isinstance(answer_obj, str) else (answer_obj or {}).get("text") or "")
+        .strip()
+    )
+    try:
+        from core import signals
+
+        long_output = signals.wants_long_answer(prompt)
+    except Exception:
+        long_output = False
+    if long_output and raw:
+        return raw
     short = (result.get("short_answer") or "").strip()
     if short:
         return short
-    answer_obj = result.get("answer")
-    raw = (answer_obj if isinstance(answer_obj, str) else (answer_obj or {}).get("text") or "").strip()
     if raw:
         try:
             import index
@@ -157,7 +173,7 @@ def write_trace(prompt: str, result: dict, target: Path) -> Path:
         )
         offset += 5
 
-    add(offset, role="assistant", content=pick_final_answer(result))
+    add(offset, role="assistant", content=pick_final_answer(result, prompt))
 
     target.write_text(
         "\n".join(json.dumps(item, ensure_ascii=False) for item in records) + "\n",
@@ -222,7 +238,7 @@ def main() -> int:
         traceback.print_exc(file=sys.stderr)
         result = {"answer": {"ok": False, "text": ""}, "trace": {"steps": []}, "short_answer": ""}
 
-    final = pick_final_answer(result)
+    final = pick_final_answer(result, prompt)
     if not final:
         final = "现有资料未提及。"
 
