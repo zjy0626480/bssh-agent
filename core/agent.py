@@ -170,9 +170,10 @@ def compose_material(evidence: list[str], limit: int = 9000, page_quota: int = 3
         for item in evidence
         if isinstance(item, str) and item.startswith(_PAGE_PREFIXES)
     ]
+    # 检索结果是线索不是结论：越晚的检索越针对已发现的缺口，配预算时更新者优先。
     searches = [
         item
-        for item in evidence
+        for item in reversed(evidence)
         if isinstance(item, str) and item.startswith(_SEARCH_PREFIXES)
     ]
     seeds = [
@@ -227,7 +228,8 @@ def _verify_material(evidence: list[str], limit: int = 60000) -> str:
         items = [
             item for item in evidence if isinstance(item, str) and item.startswith("[预检索")
         ]
-    return "\n\n".join(items)[:limit]
+    # 超出窗口时保留最新证据（后抓到的页面才是针对缺口补到的），不丢尾部
+    return "\n\n".join(reversed(items))[:limit]
 
 
 _FALLBACK_SKIP_RE = re.compile(
@@ -556,11 +558,46 @@ def _wants_number(query: str) -> bool:
 
 _NUMBER_RE = re.compile(r"(?<![\d.])(\d[\d,]*(?:\.\d+)?)(?![\d])")
 
+# 金额/数量常以不同量级写法出现：材料写「1.2 亿美元」，答案写「120,000,000 美元」
+# 或反过来；只做 raw 子串比对会把这种等值写法误判成「编造数字」而白跑一次重写。
+_NUMBER_SCALES = (
+    1_000, 1 / 1_000, 10_000, 1 / 10_000, 1_000_000, 1 / 1_000_000,
+    100_000_000, 1 / 100_000_000,
+)
+
+
+def _number_in_material(token: str, hay: str) -> bool:
+    raw = token.replace(",", "")
+    if not raw:
+        return True
+    if raw in hay:
+        return True
+    try:
+        value = float(raw)
+    except ValueError:
+        return True
+    if not value:
+        return False
+    for factor in _NUMBER_SCALES:
+        scaled = value * factor
+        for text in (f"{scaled:.0f}", f"{scaled:.1f}", f"{scaled:.2f}"):
+            if "." in text:
+                text = text.rstrip("0").rstrip(".")
+            # 换算后的候选至少保留 3 位数字；带小数点的两位有效数字（如 1.2）也算，
+            # 但 "1" 这类四舍五入后的单数字不算（会命中材料里任意数字）
+            digits = text.replace(".", "").lstrip("-")
+            if len(digits) < 3 and not ("." in text and len(digits) >= 2):
+                continue
+            if text in hay:
+                return True
+    return False
+
 
 def _ungrounded_numbers(answer: str, material: str) -> list[str]:
     """找出答案里出现、但材料全文找不到的数字（多半是编出来的编号/金额）。
 
-    只查 3 位以上的数字（年份、人数、金额、编号），1-2 位的序号/月份不追究。
+    只查 3 位以上的数字（年份、人数、金额、编号），1-2 位的序号/月份不追究；
+    千/万/百万/亿量级的等值写法（1.2亿 ↔ 120,000,000）算命中。
     """
     if not answer or not material:
         return []
@@ -570,7 +607,7 @@ def _ungrounded_numbers(answer: str, material: str) -> list[str]:
         raw = match.group(1).replace(",", "")
         if len(raw.replace(".", "")) < 3:
             continue
-        if raw in hay:
+        if _number_in_material(raw, hay):
             continue
         bad.append(match.group(1))
     return list(dict.fromkeys(bad))[:3]
@@ -615,6 +652,22 @@ _PLACEHOLDER_CELLS = frozenset(
 )
 
 
+def _table_body_rows(text: str) -> list[str]:
+    """Markdown 表格去掉表头与分隔行后的数据行；只有表头没有数据行等于空表。"""
+    rows = [
+        line.strip()
+        for line in (text or "").splitlines()
+        if line.strip().startswith("|") and line.count("|") >= 2
+    ]
+    data: list[str] = []
+    for row in rows:
+        cells = [cell.strip() for cell in row.strip("|").split("|")]
+        if all(re.fullmatch(r":?-{2,}:?", cell) for cell in cells if cell):
+            continue
+        data.append(row)
+    return data[1:] if data else []
+
+
 def _placeholder_only_table(text: str) -> bool:
     """整张表的数据格全是「未公开/缺省占位」：等于没查出来，需要换路径补检索。"""
     lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
@@ -653,6 +706,9 @@ def _weak_answer(answer: str, query: str) -> bool:
         line for line in text.splitlines() if line.strip().startswith("|") and line.count("|") >= 2
     ]
     if len(table_rows) >= 2:
+        if not _table_body_rows(text):
+            # 只写出表头就停了（数据行一条没写）：等价于没有作答
+            return True
         if _placeholder_only_table(text):
             return True
         return bool(answers.looks_broken_answer(text, query))
@@ -1147,7 +1203,9 @@ class Agent:
                 )
                 nudged = True
             # 渐进披露：长对话里旧工具输出只留头尾摘要，完整证据仍在 evidence 池
-            history_chars = int(agent_cfg.get("history_chars") or 30000)
+            base_history = int(agent_cfg.get("history_chars") or 30000)
+            # 长表/清单题要同时把多页正文留在上下文里逐条核对，压缩阈值同步放大
+            history_chars = max(base_history, 48000) if long_output else base_history
             compacted = _compact_history(messages, history_chars)
             if compacted:
                 trace.counters["history_compacted"] = int(
@@ -1226,6 +1284,18 @@ class Agent:
                 function = call.get("function") or {}
                 name = function.get("name", "")
                 follow_target = ""
+                if call_deadline is not None and time.monotonic() > call_deadline:
+                    # 本轮思考已经用掉探索阶段全部时间：再执行工具会挤占汇总预算，
+                    # 让整题在 150s 截止前拿不到最终答案（仍在 180s 硬限内就会被判超时）。
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.get("id", ""),
+                            "name": name,
+                            "content": "SKIPPED：检索时间预算已用完，不能再调用工具；请基于已有材料直接作答。",
+                        }
+                    )
+                    continue
                 if calls_made >= max_calls:
                     # 必须给每个 tool_call 回一条消息，否则下一次请求的结构不合法
                     messages.append(
@@ -1261,7 +1331,23 @@ class Agent:
                     )
                     continue
 
-                signature = name + json.dumps(args, ensure_ascii=False, sort_keys=True)
+                # 探索截止前剩下多少时间：web_search 的自身超时跟着收紧，
+                # 避免一次搜索跨过截止线把汇总时间吃掉
+                if name == "web_search" and call_deadline is not None:
+                    left = call_deadline - time.monotonic()
+                    try:
+                        requested = float(args.get("timeout") or 12)
+                    except (TypeError, ValueError):
+                        requested = 12.0
+                    if left < requested:
+                        args = dict(args)
+                        args["timeout"] = max(2.0, min(12.0, left))
+
+                # 同一 query 换 limit/timeout 再搜一遍不会得到新事实，按查询文本去重
+                signature_args = args
+                if name == "web_search" and isinstance(args, dict):
+                    signature_args = {"query": str(args.get("query") or "").strip()}
+                signature = name + json.dumps(signature_args, ensure_ascii=False, sort_keys=True)
                 if seen_calls.get(signature) is True:
                     # 只拦「同样参数已成功过」的重复调用；上次失败的调用允许重试（可能只是瞬时失败）
                     messages.append(
@@ -1344,7 +1430,7 @@ class Agent:
                 if (
                     follow_target
                     and auto_followed < _AUTO_FOLLOW_PER_QUERY
-                    and (not deadline or deadline - time.monotonic() > 25)
+                    and (not call_deadline or call_deadline - time.monotonic() > 10)
                 ):
                     attempted_urls.add(follow_target)
                     auto_followed += 1

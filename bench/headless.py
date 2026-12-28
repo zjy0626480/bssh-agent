@@ -90,7 +90,7 @@ def _short_is_cut_prefix(short: str, raw: str) -> bool:
     """
     if not short or not raw:
         return False
-    if len(raw) <= len(short) or len(raw) > 1200 or not raw.startswith(short):
+    if len(raw) <= len(short) or len(raw) > 2000 or not raw.startswith(short):
         return False
     if short[-1] in "。.!！?？;；":
         return False
@@ -131,6 +131,8 @@ def pick_final_answer(result: dict, prompt: str = "") -> str:
 
             extracted = index.extract_short_answer(raw)
             if extracted:
+                if _short_is_cut_prefix(extracted, raw):
+                    return raw
                 return extracted
         except Exception:
             pass

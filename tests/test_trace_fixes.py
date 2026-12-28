@@ -1895,6 +1895,175 @@ check(
     str([mark in _long_material for mark in ("MARK1", "MARK2", "MARK3")]),
 )
 
+# 11.9 深度排查（二）：英文检索方向去噪 / 时效误触发 / 长表抓取窗口 / 等值数字
+from plugins import search_impl as _search_mod  # noqa: E402
+from core import ground as _ground_mod  # noqa: E402
+
+_en_q = (
+    "Of the threatened fish in the Black Sea, which species are classified as Vulnerable "
+    "and live in a reef-associated habitat? Please list the fish alphabetically. Use fishbase.org data."
+)
+_en_dirs = _search_mod.plan_directions(_en_q, _en_q)
+_en_labels = {label for label, _q in _en_dirs}
+check(
+    "英文题不产出 which/please 这类垃圾主体方向",
+    "主体" not in _en_labels
+    and all(_q.strip().lower() not in {"which", "please", "th", "season"} for _l, _q in _en_dirs)
+    and any(label == "实词" for label in _en_labels),
+    str(_en_dirs),
+)
+check(
+    "英文长句方向不再有近重复的截断查询",
+    len(_en_dirs) <= 3,
+    str([(l, q[:20]) for l, q in _en_dirs]),
+)
+_who_dirs = _search_mod.plan_directions("WHO director general", "WHO director general")
+_who_all = " ".join(q for _l, q in _who_dirs)
+check("全大写缩写 WHO 不被当功能词丢掉", "who" in _who_all.lower(), _who_all)
+check(
+    "英文 known 不再误触发时效检索",
+    not _search_mod.is_fresh_query("Which actor is known for the role?")
+    and _search_mod.is_fresh_query("What happened today?")
+    and _search_mod.is_fresh_query("最新消息"),
+    "",
+)
+_en_kw = _search_mod.keyword_query(
+    "Belle II collaboration's US Physics Committee chair is from which university?"
+)
+check("英文关键词不切开单词", " " in _en_kw and not _en_kw.endswith("universit"), _en_kw)
+_long_table_q = "请以表格列出以下5家公司的2024年营收、净利润与员工数。"
+check(
+    "长表/列表题 web_fetch 放宽抓取与回填上限",
+    web_fetch_mod._content_limit(_long_table_q) == web_fetch_mod.LONG_CONTENT_LIMIT
+    and web_fetch_mod._content_limit("某电影是哪年上映的？") == web_fetch_mod.CONTENT_LIMIT,
+    str(web_fetch_mod._content_limit(_long_table_q)),
+)
+check(
+    "长表口径提示不再建议代码块包裹",
+    "```" not in prompts_mod.LONG_OUTPUT_RULE,
+    prompts_mod.LONG_OUTPUT_RULE[:60],
+)
+check(
+    "只有表头没有数据行的表格判弱答案",
+    agent_mod._weak_answer("| A | B |\n|---|---|", _table_q)
+    and not agent_mod._weak_answer("| A | B |\n|---|---|\n| 甲 | 2 |", _table_q),
+    "",
+)
+_eq_bad = agent_mod._ungrounded_numbers("开支为 120,000,000 美元", "上市开支为1.2亿美元")
+check(
+    "金额等值写法不误判为未落地数字",
+    _eq_bad == [] and agent_mod._ungrounded_numbers("编号 1712", "编号为 1714") == ["1712"],
+    str(_eq_bad),
+)
+check(
+    "ground 数值校验认可亿/千量级等值写法",
+    _ground_mod._number_present("120,000,000", "开支1.2亿美元")
+    and not _ground_mod._number_present("999,999", "开支1.2亿美元"),
+    "",
+)
+
+# 11.10 同查询不同 limit 仍去重；探索时间耗尽后跳过工具调用，把时间留给汇总
+class _SearchRegistry:
+    def __init__(self):
+        self.calls = []
+
+    def schemas(self):
+        return [{"type": "function", "function": {"name": "web_search"}}]
+
+    def names(self):
+        return ["web_search"]
+
+    def run_hook(self, name, payload):
+        return payload
+
+    def call(self, name, args, context):
+        self.calls.append(dict(args))
+        return ToolResult(
+            ok=True,
+            content="检索结果摘要",
+            data={"report": {"results": [], "backends": {}}},
+            elapsed_ms=1,
+        )
+
+
+_dup_rounds: list[list[dict]] = []
+
+
+def _fake_dup_chat(config, messages, tools=None, model=None, **kwargs):
+    if tools:
+        _dup_rounds.append([dict(m) for m in messages])
+        if len(_dup_rounds) == 1:
+            return agent_mod.llm.Reply(
+                ok=True, text="", model="fake",
+                tool_calls=[{"id": "d1", "type": "function", "function": {
+                    "name": "web_search",
+                    "arguments": json.dumps({"query": "某实体 2024 营收", "limit": 5})}}],
+            )
+        if len(_dup_rounds) == 2:
+            return agent_mod.llm.Reply(
+                ok=True, text="", model="fake",
+                tool_calls=[{"id": "d2", "type": "function", "function": {
+                    "name": "web_search",
+                    "arguments": json.dumps({"query": "某实体 2024 营收", "limit": 8})}}],
+            )
+        return agent_mod.llm.Reply(ok=True, text="答案", model="fake")
+    return agent_mod.llm.Reply(ok=True, text="答案", model="fake")
+
+
+_dup_reg = _SearchRegistry()
+agent_mod.llm.chat = _fake_dup_chat
+try:
+    _dup_res = agent_mod.Agent(
+        {"agent": {"max_rounds": 4, "max_tool_calls": 4}, "llm": {"max_tokens": 1200}}, _dup_reg
+    ).ask("某个实体的别称是什么？", deadline_s=120)
+finally:
+    agent_mod.llm.chat = _orig_chat
+_dup_msgs2 = [m for _round in _dup_rounds for m in _round]
+check(
+    "同 query 仅换 limit 的重复搜索被拦下",
+    len(_dup_reg.calls) == 1
+    and any(
+        m.get("role") == "tool" and "重复调用" in str(m.get("content") or "")
+        for m in _dup_msgs2
+    ),
+    f"calls={len(_dup_reg.calls)}",
+)
+
+_guard_reg = _SearchRegistry()
+_guard_msgs: list[list[dict]] = []
+
+
+def _fake_slow_chat(config, messages, tools=None, model=None, **kwargs):
+    if tools:
+        _guard_msgs.append([dict(m) for m in messages])
+        if len(_guard_msgs) == 1:
+            time.sleep(0.8)
+            return agent_mod.llm.Reply(
+                ok=True, text="", model="fake",
+                tool_calls=[{"id": "g1", "type": "function", "function": {
+                    "name": "web_search", "arguments": json.dumps({"query": "TIMEOUT_SENTINEL"})}}],
+            )
+        return agent_mod.llm.Reply(ok=True, text="直接作答", model="fake")
+    return agent_mod.llm.Reply(ok=True, text="直接作答", model="fake")
+
+
+agent_mod.llm.chat = _fake_slow_chat
+try:
+    _guard_res = agent_mod.Agent(
+        {"agent": {"max_rounds": 4, "max_tool_calls": 4}, "llm": {"max_tokens": 1200}}, _guard_reg
+    ).ask("某个超时问题是什么？", deadline_s=28.5)
+finally:
+    agent_mod.llm.chat = _orig_chat
+_check_counters = (_guard_res.get("trace") or {}).get("counters") or {}
+check(
+    "探索预算耗尽后的工具调用被跳过，改走强制兜底检索",
+    len(_guard_reg.calls) == 1
+    and "TIMEOUT_SENTINEL" not in json.dumps(_guard_reg.calls[0], ensure_ascii=False)
+    and _guard_reg.calls[0].get("limit") == 4
+    and bool(_guard_res.get("answer")),
+    f"calls={_guard_reg.calls} forced={_check_counters.get('forced_search')}",
+)
+
 # ---------------------------------------------------------------- 汇总
 passed = sum(1 for _name, ok, _detail in results if ok)
 for name, ok, detail in results:

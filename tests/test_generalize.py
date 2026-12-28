@@ -124,6 +124,7 @@ CODE_FILES = [
     "core/ground.py",
     "core/prompts.py",
     "core/signals.py",
+    "core/answers.py",
     "plugins/search_impl.py",
     "plugins/fetch_impl.py",
     "plugins/web_fetch.py",

@@ -224,10 +224,27 @@ _NON_ENTITY_RE = re.compile(
     "|".join(re.escape(word) for word in sorted(_NON_ENTITY_WORDS, key=len, reverse=True)),
     re.I,
 )
-# 英文检索词里的功能词与泛称，不是专名。
+# 英文检索词里的功能词、疑问词与请求词，不是专名。
+# 英文题干几乎都是「Which ... / Please list ... / ... is from which ...」结构，
+# 不过滤会让「主体」方向变成 "which/please/th" 这类垃圾查询，既白烧 Tavily
+# 额度又把无关结果混进融合池；也会让跑题判定把功能词当成了实体。
 _EN_STOPWORDS = frozenset({
     "of", "the", "and", "in", "on", "for", "to", "a", "an", "with", "by", "at",
-    "from", "is", "are", "was", "were", "be", "it", "its", "this", "that",
+    "from", "is", "are", "was", "were", "be", "been", "being", "it", "its",
+    "this", "that", "these", "those", "as", "or", "if", "but", "not", "no",
+    "into", "about", "after", "before", "between", "during", "through", "under",
+    "over", "than", "then", "per", "also", "only", "just", "very", "can", "could",
+    "should", "would", "will", "shall", "may", "might", "must", "do", "does", "did",
+    "have", "has", "had", "having", "you", "your", "we", "our", "they", "their",
+    "he", "she", "him", "his", "her", "them", "me", "my", "i", "us", "who", "whom",
+    "whose", "what", "which", "when", "where", "why", "how", "please", "kindly",
+    "list", "all", "each", "every", "any", "some", "many", "much", "more", "most",
+    "other", "another", "such", "same", "own", "so", "too", "there", "here",
+})
+# 即使全大写也仍按功能词处理的基础冠词/介词（避免句首大写 "The" 被当专名）
+_EN_BASE_FUNCTION = frozenset({
+    "the", "a", "an", "of", "in", "on", "for", "to", "and", "or", "at", "by",
+    "from", "is", "are", "was", "were", "be", "as", "it", "its", "this", "that",
 })
 
 # 提问词：中文问句的属性词通常在提问词之前，从这里截断比删词更稳
@@ -340,7 +357,14 @@ def keyword_query(query: str, limit: int = 48) -> str:
     text = re.sub(r"[\s\u3000]+", " ", text).strip(" ，。；：、,.;:？?！!“”\"'（）()")
     text = _TRAILING_PARTICLES_RE.sub("", text).strip(" ，。；：、,.;:")
     if len(text) > limit:
-        text = text[:limit].strip(" ，。；：、,.;:")
+        if _CJK_CHAR_RE.search(text):
+            text = text[:limit]
+        else:
+            # 英文问句在词中间硬截断会得到半个词（引擎无法匹配）：
+            # 放宽到 80 字符并按空格收口，保住完整问句主干
+            cut = text[: max(limit, 80)]
+            text = cut.rsplit(" ", 1)[0] if " " in cut else cut
+        text = text.strip(" ，。；：、,.;:")
     return text
 
 
@@ -406,7 +430,13 @@ def _candidates(text: str) -> list[str]:
     text = _NON_ENTITY_RE.sub(lambda m: " " * len(m.group(0)), text)
     for token in re.findall(r"[A-Za-z][A-Za-z0-9._+-]{1,}", text):
         lowered = token.lower()
-        if lowered in _EN_STOPWORDS:
+        if lowered in _EN_STOPWORDS and not (
+            token.isupper() and len(token) >= 2 and lowered not in _EN_BASE_FUNCTION
+        ):
+            # 常见功能词跳过；全大写缩写（WHO/US/II）不按功能词处理
+            continue
+        if len(token) < 3 and not token.isupper():
+            # "th" 这类截断残片（常来自 "19th"）不是实体
             continue
         scored.append((3, 0, lowered))
     for match in re.finditer(r"[\u4e00-\u9fff]+", text):
@@ -485,6 +515,36 @@ def _wants_specified_source(query: str) -> bool:
     return signals.wants_specified_source(query)
 
 
+# 英文问句骨架词：疑问词/请求词/功能词。去掉它们后剩下的实词串才是搜索意图本身。
+_EN_QUESTION_WORDS = frozenset({
+    "which", "what", "who", "whom", "whose", "when", "where", "why", "how",
+    "please", "kindly", "list", "tell", "give", "find", "show", "name", "called",
+    "known", "many", "much", "does", "did", "is", "are", "was", "were", "the",
+    "a", "an", "of", "in", "on", "for", "to", "and", "or", "with", "by", "at",
+    "from", "as", "that", "this", "these", "those", "it", "its", "be", "been",
+    "has", "have", "had", "do", "can", "could", "should", "would", "will",
+    "shall", "may", "about", "into", "over", "under", "between", "after",
+    "before", "during", "through", "than", "then", "also", "only", "just",
+})
+
+
+def _english_content_query(text: str, limit: int = 100) -> str:
+    """英文实词查询：去疑问词/请求词/功能词，保留原大小写、数字与连字符词。"""
+    words = re.findall(r"[A-Za-z0-9][A-Za-z0-9'’._+\-]*", text or "")
+    kept: list[str] = []
+    for word in words:
+        lowered = word.lower().strip("'’.")
+        if lowered in _EN_QUESTION_WORDS or len(word) < 2:
+            continue
+        if word not in kept:
+            kept.append(word)
+    joined = " ".join(kept)
+    if len(joined) > limit:
+        cut = joined[:limit]
+        joined = cut.rsplit(" ", 1)[0] if " " in cut else cut
+    return _clean(joined)
+
+
 def plan_directions(query: str, original: str = "") -> list[tuple[str, str]]:
     """把一次检索拆成 3-5 个并行的「方向子任务」（总分总架构）。
 
@@ -500,11 +560,24 @@ def plan_directions(query: str, original: str = "") -> list[tuple[str, str]]:
     directions: list[tuple[str, str]] = []
     seen: set[str] = set()
 
-    def add(label: str, value: str) -> None:
+    def _compact(value: str) -> str:
+        return re.sub(r"[^0-9a-z\u4e00-\u9fff]+", "", (value or "").lower())
+
+    def add(label: str, value: str, keep_prefix: bool = False) -> None:
         value = _clean(value).strip()
         key = value.lower()
         if not value or key in seen:
             return
+        compact = _compact(value)
+        for existing in seen:
+            other = _compact(existing)
+            if not compact or not other:
+                continue
+            # 与前一条只差标点，或只是前一条被硬截断的前半段（长句缩写/原题方向）：
+            # 同一查询不再占一个并行任务，省掉重复的付费后端调用。
+            # 主体/实词/专名这类「刻意压短」的方向不参与前缀去重，否则会被原句吞掉。
+            if compact == other or (not keep_prefix and other.startswith(compact)):
+                return
         seen.add(key)
         directions.append((label, value))
 
@@ -549,39 +622,47 @@ def plan_directions(query: str, original: str = "") -> list[tuple[str, str]]:
     named = quoted_names(search_text)
     if handle:
         # @账号是平台上的唯一标识：原样检索比把账号拆成普通词命中率高得多。
-        add("账号", f"@{handle.group(1)}")
+        add("账号", f"@{handle.group(1)}", keep_prefix=True)
         specialized = True
     elif named:
         # 引号标注的专名（博主名/账号名/作品名）整体检索：
         # 拆成单字或拼音会撞上词典页/同名品牌，整体反而是最精确的键。
-        add("专名", named[0])
+        add("专名", named[0], keep_prefix=True)
         if len(named) > 1:
-            add("专名2", named[1])
+            add("专名2", named[1], keep_prefix=True)
         specialized = True
     elif _wants_extreme_item(search_text) and cleaned:
         # 极值题要命中「按赞/播放排序」的条目页，而不是泛泛的账号简介：
         # 加一条排序方向，让结果里出现能点进去的具体条目。
-        add("极值", _clean(f"{cleaned} 最高 热门"))
+        add("极值", _clean(f"{cleaned} 最高 热门"), keep_prefix=True)
         specialized = True
     elif _wants_list_task(search_text) and cleaned:
-        add("列表", _clean(f"{cleaned} 列表 通知"))
+        add("列表", _clean(f"{cleaned} 列表 通知"), keep_prefix=True)
         specialized = True
     elif _wants_image_task(search_text) and cleaned:
-        add("图注", _clean(f"{cleaned} 图片 图注"))
+        add("图注", _clean(f"{cleaned} 图片 图注"), keep_prefix=True)
         specialized = True
     elif _wants_specified_source(search_text) and cleaned:
         # 「进入某官网 / 某人主页 / 某频道视频页」这类题，正文答案只在站内页；
         # 加一条站名信号方向，让结果里出现可定向的官方域名，供 site: 补检使用。
-        add("站内", _clean(f"{cleaned} 官方 主页"))
+        add("站内", _clean(f"{cleaned} 官方 主页"), keep_prefix=True)
         specialized = True
 
     # 主体方向：只搜实体名本身。中文引擎对带属性词的长查询容易退化，
     # 短实体名往往一击命中（纯通用规律，与具体题目无关）。
+    # 英文题没有「短实体名」可抽（抽出来只会是 which/please 这类功能词），
+    # 改补一条去掉疑问词/功能词后的实词查询，搜索引擎对实词短语的召回更稳。
     if not specialized:
-        for name in _candidates(cleaned or query)[:2]:
-            if len(name) >= 2:
-                add("主体", name)
-                break
+        if is_cjk_query(query):
+            for name in _candidates(cleaned or query)[:2]:
+                if len(name) >= 2:
+                    add("主体", name, keep_prefix=True)
+                    break
+        else:
+            # 实词方向从完整题干抽取（cleaned 可能已在 80 字符处截断）
+            content_query = _english_content_query(query)
+            if content_query:
+                add("实词", content_query, keep_prefix=True)
 
     # 快照型题多留两个方向给邻近日期，其余题维持原来的 5 路上限（不额外烧额度）
     return directions[:7 if wants_snapshot(query) else 5]
@@ -785,7 +866,14 @@ def _expand_by_shape(query: str) -> list[str]:
 
 def is_fresh_query(query: str) -> bool:
     lowered = (query or "").lower()
-    return any(word in lowered for word in FRESH_WORDS)
+    for word in FRESH_WORDS:
+        if word.isascii():
+            # 英文按词边界匹配："known"/"snow" 里的 "now" 不是时效意图
+            if re.search(rf"(?<![a-z]){re.escape(word)}(?![a-z])", lowered):
+                return True
+        elif word in lowered:
+            return True
+    return False
 
 
 # ---------------- URL 与文本工具 ----------------
@@ -1582,7 +1670,12 @@ def _authority_followup(
     target = _followup_query(query, host)
     if not target:
         return [], ""
-    backend = next((name for name in ("bing", "bing-global", "tavily") if name in BACKENDS), chosen[0])
+    # 二段 site: 补检按语种选索引：中文题用中文索引，英文题用国际索引，
+    # 否则英文 site: 查询落到中文索引里常被本地化结果淹没。
+    preference = (
+        ("bing", "bing-global", "tavily") if is_cjk_query(query) else ("bing-global", "bing", "tavily")
+    )
+    backend = next((name for name in preference if name in BACKENDS), chosen[0])
     if backend not in BACKENDS:
         return [], ""
     try:
@@ -1836,6 +1929,9 @@ def search(
                 for name in names
             )
         ]
+        # 过滤后还留着命中主体词的结果：说明只是相关度分数偏低、并非跑题，
+        # 保留它们即可；不能再拿「单字主体候选」重查一遍把对的结果覆盖成泛词页。
+        offtopic = not results
 
     # 空手或跑题时自己再换查询，不等模型下一轮来试。
     # 顺序是「实体名单独搜 → 关键词串」：中文引擎对带属性词的长查询会退化成单字，

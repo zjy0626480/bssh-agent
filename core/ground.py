@@ -57,11 +57,18 @@ def _number_present(token: str, blob: str) -> bool:
         value = float(digits)
     except ValueError:
         return True  # 解析不了的不做判断，避免误删
-    for factor in (1, 1000, 1 / 1000, 10000, 1 / 10000, 1000000):
+    for factor in (1, 1000, 1 / 1000, 10000, 1 / 10000, 1000000, 1 / 1000000, 100000000, 1 / 100000000):
         scaled = value * factor
         # 整数形态与保留一位小数的形态都试一遍
         for candidate in (f"{scaled:.0f}", f"{scaled:.1f}", f"{scaled:.2f}"):
-            if candidate.replace(".0", "") and candidate.replace(".0", "") in blob:
+            text = candidate
+            if "." in text:
+                text = text.rstrip("0").rstrip(".")
+            digits = text.replace(".", "").lstrip("-")
+            # 单数字候选（四舍五入到 "1"/"0"）会命中任意材料，不算等值证据
+            if len(digits) < 3 and not ("." in text and len(digits) >= 2):
+                continue
+            if text and text in blob:
                 return True
     return False
 

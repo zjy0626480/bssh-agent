@@ -18,6 +18,10 @@ NAME = "web_fetch"
 _SETTINGS: dict = {}
 # 单次抓取回填给模型的正文上限（字符）；原生正文仍完整保存在 data.page.text
 CONTENT_LIMIT = 3000
+# 表格/完整清单题需要整页多行数据（一张表常超过 3000 字，硬截会把后半张表丢掉），
+# 回填/抓取上限与多页总预算按题型放宽；证据池与汇总窗口同比例放大。
+LONG_CONTENT_LIMIT = 5000
+LONG_MULTI_BUDGET = 18000
 
 # 题干形态信号统一来自 core.signals（与 agent 层共用同一份判断）
 _IMAGE_Q_RE = signals.IMAGE_DEPENDENT_RE
@@ -36,6 +40,14 @@ def _wants_image(query: str) -> bool:
 
 def _wants_list(query: str) -> bool:
     return signals.wants_list(query)
+
+
+def _is_long_query(query: str) -> bool:
+    return signals.wants_long_answer(query or "") or _wants_list(query or "")
+
+
+def _content_limit(query: str) -> int:
+    return LONG_CONTENT_LIMIT if _is_long_query(query) else CONTENT_LIMIT
 
 
 def _looks_like_list_page(page: dict) -> bool:
@@ -116,7 +128,10 @@ def _format_multi(pages: list[dict], query: str = "") -> ToolResult:
             data={"pages": pages},
         )
     # 每页正文上限按成功页数均分总预算，页数多时不至于把某一页整段挤掉
-    per_limit = min(CONTENT_LIMIT, max(1600, 9000 // len(ok_pages)))
+    per_limit = min(
+        _content_limit(query),
+        max(1600, (LONG_MULTI_BUDGET if _is_long_query(query) else 9000) // len(ok_pages)),
+    )
     blocks: list[str] = []
     wants_visual = _wants_image(query) or _wants_list(query)
     for index, page in enumerate(ok_pages, 1):
@@ -237,6 +252,10 @@ def _handle(args: dict, ctx) -> ToolResult:
     # 长文档（PDF 财报、公告）按关键词定位，避免关键那行被挤到窗口外
     focus = str(args.get("focus") or "").strip()[:80]
     query = getattr(ctx, "query", "") or ""
+    content_limit = _content_limit(query)
+    if _is_long_query(query):
+        # 长表/完整清单题：抓取层也多给正文，避免后半张表在抓取阶段就被截掉
+        max_chars = max(max_chars, content_limit)
     # 明确要把多个地址都读一遍（翻页/多页列表核对）时用 all_pages；
     # 同一系列翻页/同栏目明细地址自动按多页处理；其余多 url 仍按候选镜像择优。
     all_pages = bool(args.get("all_pages") or args.get("multi_page")) or _is_page_series(urls)
@@ -319,7 +338,7 @@ def _handle(args: dict, ctx) -> ToolResult:
         }
     header = f"{page.get('title') or '(无标题)'} · {page.get('chars')} 字 · {page.get('quality')}"
     # 回填给模型的正文留够事实即可：整页塞进上下文会让多轮对话的 token 成倍膨胀
-    body = _clip_text(page.get("text") or "", CONTENT_LIMIT)
+    body = _clip_text(page.get("text") or "", content_limit)
     # 页面里链到的公告/年报/白皮书 PDF 往往才是原始数据所在：把链接交回去，
     # 模型可以再抓一次直接读那份文件，不用指望搜索引擎能直接索引到它。
     links = page.get("doc_links") or []

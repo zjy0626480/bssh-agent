@@ -15,8 +15,9 @@ from . import search_impl
 
 NAME = "web_search"
 _SETTINGS: dict = {}
-# 工具返回给模型的检索结果上限（字符）；提示类钩子放在正文之前，不会被长列表挤掉
-CONTENT_LIMIT = 2800
+# 工具返回给模型的检索结果上限（字符）；提示类钩子放在正文之前，不会被长列表挤掉。
+# 5 条结果（标题 + URL + 340 字摘要）常略超 2800，留出余量让第 5 条也完整进上下文。
+CONTENT_LIMIT = 3200
 
 
 def setup(settings: dict) -> None:
@@ -140,7 +141,7 @@ def _handle(args: dict, ctx) -> ToolResult:
             f"   {item['url']}\n   {' '.join((item.get('snippet') or '').split())[:340]}"
         )
     body = "\n".join(rows)
-    budget = max(800, CONTENT_LIMIT - len(head_text))
+    budget = max(800, CONTENT_LIMIT - len(head_text) - 1)  # 1 留给 head 与正文之间的换行
     content = head_text + ("\n" + body[:budget] if body else "")
     return ToolResult(ok=True, content=content, data={"report": report})
 
