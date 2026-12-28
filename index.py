@@ -339,8 +339,14 @@ def _tighten_answer(query: str, text: str) -> str:
             return re.sub(r"\s+", "", pcts[0])
 
     def _drop(match: re.Match) -> str:
-        inner = match.group(1) or ""
+        inner = (match.group(1) or "").strip()
         if re.search(r"\d", inner):
+            return match.group(0)
+        # 纯拉丁字母/缩写括注（如标题里的「(PADO)」「(ABC)」）是原文专名的一部分，不能删；
+        # 只删中文解释性括注（如「（法律领域）」）。
+        if inner and not re.search(r"[\u4e00-\u9fff]", inner) and re.fullmatch(
+            r"[A-Za-z0-9][A-Za-z0-9&./'’\- ]{1,24}", inner
+        ):
             return match.group(0)
         return ""
 
@@ -420,6 +426,22 @@ def _format_compliance(query: str, text: str) -> str:
     return ""
 
 
+def _is_english_query(query: str) -> bool:
+    """题干是否以英文为主（问句几乎不含汉字、拉丁字母占多数）。"""
+    text = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", query or "")
+    text = re.sub(r"https?://\S+", " ", text)
+    cjk = len(re.findall(r"[\u4e00-\u9fff]", text))
+    latin = len(re.findall(r"[A-Za-z]", text))
+    return cjk == 0 and latin >= 20
+
+
+def _localize_list_answer(query: str, short: str, long_output: bool) -> str:
+    """英文题的并列答案用英文逗号，不用中文顿号（判分按英文列表切分时顿号不算分隔符）。"""
+    if short and not long_output and _is_english_query(query):
+        return short.replace("、", ", ")
+    return short
+
+
 def run_agent(
     query: str,
     config: dict | None = None,
@@ -458,6 +480,7 @@ def run_agent(
     if not long_output and not _looks_structured_output(text):
         text = _tighten_answer(query, text)
     short = text if long_output else extract_short_answer(text)
+    short = _localize_list_answer(query, short, long_output)
     strict = _format_compliance(query, short or text)
     if strict:
         short = strict

@@ -1256,8 +1256,47 @@ def _focus_hit_block(text: str, focus: str, limit: int = 6) -> str:
     )
 
 
+# 反爬/安全拦截页（HTTP 200 但正文是提示页）与错误页（404/缺 Key）的通用特征。
+# 这类页面字数不少，会骗过长度质量分级；必须显式告诉模型「这不是正文，换源」。
+_BLOCKED_PAGE_RE = re.compile(
+    r"security precaution|deliberately taken offline|checking your browser|"
+    r"verify (?:you are|that you are) (?:a )?human|just a moment\.\.\.|attention required|"
+    r"request (?:was )?blocked|access to this page has been denied|unusual traffic|"
+    r"enable javascript and cookies|please enable cookies|cf-chl|"
+    r"安全验证|人机验证|访问受限|访问过于频繁|请开启\s*javascript|拒绝访问",
+    re.I,
+)
+_ERROR_PAGE_RE = re.compile(
+    r"missing key|invalid api key|not found|page not found|404 not found|"
+    r"页面不存在|找不到页面|内容不存在|链接已失效",
+    re.I,
+)
+
+
+def _blocked_page_block(text: str) -> str:
+    """短页面命中反爬/错误特征时返回提示块；正常长文不触发。"""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    head = raw[:1500]
+    if len(raw) <= 4000 and _BLOCKED_PAGE_RE.search(head):
+        return (
+            "【⚠ 本页疑似反爬/安全拦截页（或维护提示页），不是目标正文：请改用该站的具体数据页/"
+            "公开接口/下载文件，或用 web_archive 取历史快照；不要根据本页作答。】"
+        )
+    if len(raw) < 1200 and _ERROR_PAGE_RE.search(head):
+        return (
+            "【⚠ 本页是错误/无效页（404、缺参数或缺 Key 等），没有题目要的数据：请换一个来源或"
+            "该站正确的数据接口/下载地址，不要根据本页作答。】"
+        )
+    return ""
+
+
 def _prepend_blocks(text: str, topics: list[str] | None = None) -> str:
     """在 focus 截取后的正文前补上结构化字段块（主题分类 / 日期字段 / 主页资料 / 视频排序）。"""
+    blocked_block = _blocked_page_block(text)
+    if blocked_block and "【⚠ 本页" not in text:
+        text = blocked_block + "\n" + text
     topic_block = _topic_block(topics if topics is not None else _page_topics("", text))
     if topic_block and "【页面主题/分类" not in text:
         text = topic_block + "\n" + text

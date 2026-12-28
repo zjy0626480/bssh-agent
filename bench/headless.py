@@ -82,6 +82,21 @@ def parse_args(argv: list[str]) -> tuple[str, str, str]:
     return baseurl, key, prompt
 
 
+def _short_is_cut_prefix(short: str, raw: str) -> bool:
+    """短答是否只是长答案被 120 字上限硬截断的前半句（如长论文标题少了最后几个词）。
+
+    判分只认一个完整实体，截断后的标题必错；这种情况改交长答案原文。
+    """
+    if not short or not raw:
+        return False
+    if len(raw) <= len(short) or len(raw) > 400 or not raw.startswith(short):
+        return False
+    if short[-1] in "。.!！?？;；":
+        return False
+    nxt = raw[len(short)]
+    return nxt.isalnum() or nxt in " _-"
+
+
 def pick_final_answer(result: dict, prompt: str = "") -> str:
     """accuracy@1 默认只看一句结论；但表格/清单题必须交完整多行答案。
 
@@ -104,6 +119,8 @@ def pick_final_answer(result: dict, prompt: str = "") -> str:
         return raw
     short = (result.get("short_answer") or "").strip()
     if short:
+        if _short_is_cut_prefix(short, raw):
+            return raw
         return short
     if raw:
         try:

@@ -30,6 +30,9 @@ class Reply:
     usage: dict = field(default_factory=dict)
     error: str = ""
     elapsed_ms: int = 0
+    # 网关给的结束原因（"stop" / "length" / "tool_calls" …）：长表格被 max_tokens
+    # 截断时只有这里能看出来，调用方据此决定是否续写。
+    finish_reason: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -40,6 +43,7 @@ class Reply:
             "usage": self.usage,
             "error": self.error,
             "elapsed_ms": self.elapsed_ms,
+            "finish_reason": self.finish_reason,
         }
 
 
@@ -132,7 +136,8 @@ class OpenAIAdapter(BaseAdapter):
                 time.sleep(0.6 * attempt)
 
         try:
-            choice = data["choices"][0]["message"]
+            raw_choice = data["choices"][0]
+            choice = raw_choice["message"]
         except (KeyError, IndexError, TypeError):
             return Reply(ok=False, error=f"响应结构异常: {str(data)[:200]}", model=payload["model"])
 
@@ -146,6 +151,7 @@ class OpenAIAdapter(BaseAdapter):
             usage=data.get("usage") or {},
             error="" if (text or calls) else "模型返回空内容",
             elapsed_ms=elapsed,
+            finish_reason=str(raw_choice.get("finish_reason") or ""),
         )
 
 
@@ -185,12 +191,14 @@ class AnthropicAdapter(BaseAdapter):
 
         blocks = data.get("content") or []
         text = "".join(block.get("text", "") for block in blocks if block.get("type") == "text")
+        stop_reason = str(data.get("stop_reason") or "")
         return Reply(
             ok=bool(text.strip()),
             text=text.strip(),
             model=data.get("model") or payload["model"],
             usage=data.get("usage") or {},
             elapsed_ms=elapsed,
+            finish_reason="length" if stop_reason == "max_tokens" else stop_reason,
         )
 
 

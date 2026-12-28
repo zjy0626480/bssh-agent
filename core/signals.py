@@ -93,6 +93,13 @@ SPECIFIED_SOURCE_RE = re.compile(
     re.I,
 )
 HANDLE_RE = re.compile(r"@([A-Za-z0-9_.]{3,})")
+# 指定数据源题：题干点名某个网站/数据库/官方统计表（含 "Using https://..."、"Use xxx.org data"）。
+DATA_SOURCE_RE = re.compile(
+    r"using\s+(?:the\s+)?https?://|use\s+[\w.-]+\.(?:org|com|gov|net|edu|io)\b|"
+    r"according to .{0,60}(?:bureau|census|agency|website|database|tables?|statistics)|"
+    r"使用.{0,14}(?:网站|平台|数据库|官网|官网数据)|根据.{0,14}(?:网站|平台|数据库|官网)",
+    re.I,
+)
 
 # ---------------------------------------------------------------- 长答案形态
 # 输出整张表格 / 完整清单的题型：答案本身是一张 Markdown 表或多行枚举，
@@ -209,3 +216,8 @@ def wants_specified_source(query: str) -> bool:
     """题干是否点名了官网/主页/频道/账号等指定来源。"""
     text = query or ""
     return bool(SPECIFIED_SOURCE_RE.search(text) or HANDLE_RE.search(text))
+
+
+def wants_data_source(query: str) -> bool:
+    """题干是否点名了某个网站/数据库/统计表作为数据来源。"""
+    return bool(DATA_SOURCE_RE.search(query or ""))

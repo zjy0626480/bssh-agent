@@ -265,6 +265,76 @@ def _fallback_from_evidence(query: str, evidence: list[str]) -> str:
     return best[:120]
 
 
+def _looks_cut(text: str) -> bool:
+    """长答案是否写到一半断了：未闭合的代码块，或最后一行表格没写完。
+
+    网关不返回 finish_reason 时的兜底判断；有 finish_reason 时以它为准。
+    """
+    raw = (text or "").rstrip()
+    if not raw:
+        return False
+    if raw.count("```") % 2 == 1:
+        return True
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    table = [line for line in lines if line.startswith("|")]
+    if len(table) >= 2:
+        header = table[0]
+        last = table[-1]
+        if last is not header and (not last.endswith("|") or last.count("|") < header.count("|")):
+            return True
+    return False
+
+
+def _single_try_config(config: dict) -> dict:
+    """汇总调用不重试：单次已接近整题剩余时间，适配器再重试一次会把总耗时翻倍超限。"""
+    try:
+        copied = dict(config)
+        llm_conf = dict(copied.get("llm") or {})
+        llm_conf["max_retries"] = 0
+        copied["llm"] = llm_conf
+        return copied
+    except Exception:
+        return config
+
+
+def _continue_cut_output(config: dict, messages: list[dict], text: str, timeout: float,
+                         max_tokens: int, started: float) -> str:
+    """长表格/清单被输出上限截断时，让模型从断点续写（不重头来）。
+
+    续写与首次汇总共用同一份时间预算（started 起算的 timeout 秒），
+    时间不够就带着已写出的部分交卷，绝不为了续写拖过整题时限。
+    """
+    merged = text
+    for _ in range(2):
+        if not _looks_cut(merged):
+            break
+        left = timeout - (time.monotonic() - started) - 2.0
+        if left < 8.0:
+            break
+        messages.append({"role": "assistant", "content": merged})
+        messages.append(
+            {
+                "role": "user",
+                "content": "上一次输出因长度上限被截断。请紧接着截断处继续输出剩余内容："
+                "不要重复已输出的部分，不要重新开头，不要解释，只接着写。",
+            }
+        )
+        more = llm.chat(
+            _single_try_config(config),
+            messages,
+            temperature=0.0,
+            timeout=min(left, 30.0),
+            max_tokens=max_tokens,
+        )
+        tail = (more.text or "").strip() if more.ok else ""
+        if not tail:
+            break
+        merged += tail
+        messages.pop()
+        messages.pop()
+    return merged
+
+
 def synth_answer(
     config: dict,
     query: str,
@@ -311,17 +381,39 @@ def synth_answer(
         {"role": "system", "content": system},
         {"role": "user", "content": content},
     ]
+    started = time.monotonic()
+    call_config = _single_try_config(config)
     reply = llm.chat(
-        config, messages, temperature=0.0, timeout=timeout, max_tokens=max_tokens
+        call_config, messages, temperature=0.0, timeout=timeout, max_tokens=max_tokens
     )
     # 平台下发的模型若不支持图片输入，带图 content 会直接报错；退回纯文本再汇总一次，
     # 不能因为汇总带图把已经抓到的材料整份丢掉。
     if not reply.ok and not isinstance(content, str):
         messages[1]["content"] = user_text
         reply = llm.chat(
-            config, messages, temperature=0.0, timeout=timeout, max_tokens=max_tokens
+            call_config, messages, temperature=0.0, timeout=timeout, max_tokens=max_tokens
         )
-    return (reply.text or "").strip() if reply.ok else ""
+    # 部分网关拒绝过大的 max_tokens（400/参数错误）：退回常规上限再汇总，别整份材料白抓。
+    if (
+        not reply.ok
+        and max_tokens
+        and max_tokens > 4096
+        and re.search(r"max_tokens|maximum|too large|invalid|400", reply.error or "", re.I)
+    ):
+        reply = llm.chat(
+            call_config, messages, temperature=0.0, timeout=timeout, max_tokens=4096
+        )
+    text = (reply.text or "").strip() if reply.ok else ""
+    # 长表格/清单写到一半被输出上限截断（finish_reason=length 或代码块/表格行未闭合）：
+    # 接着断点续写，合并成完整答案；短答不做续写。
+    if text and long_output and (
+        reply.finish_reason == "length"
+        or (not reply.finish_reason and _looks_cut(text))
+    ):
+        text = _continue_cut_output(
+            config, messages, text, timeout, min(max_tokens or 4000, 4000), started
+        )
+    return text
 
 
 def plan_queries(config: dict, query: str, evidence: list[str], missing: list[str]) -> list[str]:
@@ -451,13 +543,46 @@ def _vague_identity(answer: str, query: str) -> bool:
     return bool(_VAGUE_IDENTITY_RE.search(text))
 
 
+_PLACEHOLDER_CELLS = frozenset(
+    {"未公开", "未公布", "未披露", "/", "-", "—", "–", "na", "n/a", "暂无", "无", "未知", "不详", ""}
+)
+
+
+def _placeholder_only_table(text: str) -> bool:
+    """整张表的数据格全是「未公开/缺省占位」：等于没查出来，需要换路径补检索。"""
+    lines = [line.strip() for line in (text or "").splitlines() if line.strip()]
+    rows = [line for line in lines if line.startswith("|") and line.count("|") >= 2]
+    if len(rows) < 3:
+        return False
+    data: list[str] = []
+    for row in rows:
+        cells = [cell.strip() for cell in row.strip("|").split("|")]
+        if all(re.fullmatch(r":?-{2,}:?", cell) for cell in cells if cell):
+            continue  # 分隔行
+        data.append(row)
+    data = data[1:]  # 去掉表头
+    if not data:
+        return False
+    cells: list[str] = []
+    for row in data:
+        cells.extend(
+            cell.strip().strip("*`").lower() for cell in row.strip("|").split("|")
+        )
+    return bool(cells) and all(cell in _PLACEHOLDER_CELLS for cell in cells)
+
+
 def _weak_answer(answer: str, query: str) -> bool:
-    """结论是不是「没答出来」：放弃式措辞、该给数字却没数字、该给学历却只给笼统身份。"""
+    """结论是不是「没答出来」：放弃式措辞、该给数字却没数字、该给学历却只给笼统身份。
+
+    表格题整表数据格全是占位符（未公开/缺省）同样算没答出来。
+    """
     text = (answer or "").strip()
     if not text:
         return True
     lowered = text.lower()
     if any(marker in text or marker in lowered for marker in _WEAK_MARKERS):
+        return True
+    if _placeholder_only_table(text):
         return True
     if _wants_number(query) and not re.search(r"\d", text):
         return True
@@ -737,6 +862,16 @@ def _flatten_image_messages(messages: list[dict]) -> bool:
     return changed
 
 
+def _tool_budget(agent_cfg: dict, long_output: bool) -> tuple[int, int]:
+    """单题允许的 ReAct 轮次与工具调用次数；表格/清单题要逐个主体核对，放宽上限。"""
+    max_rounds = int(agent_cfg.get("max_rounds", 6))
+    max_calls = int(agent_cfg.get("max_tool_calls", 12))
+    if long_output:
+        max_rounds = max(max_rounds, int(agent_cfg.get("long_max_rounds", 8) or 8))
+        max_calls = max(max_calls, int(agent_cfg.get("long_max_tool_calls", 16) or 16))
+    return max_rounds, max_calls
+
+
 class Agent:
     def __init__(self, config: dict, registry: Registry) -> None:
         self.config = config
@@ -762,9 +897,11 @@ class Agent:
         max_tokens: int | None = None,
     ) -> str:
         """统一入口：带初稿、带图、按剩余预算给超时。"""
-        timeout = 60.0
+        # 长答案（max_tokens>4096）要写出整张表并留续写时间，上限放到 90s；短答 60s 足够
+        cap = 90.0 if (max_tokens and max_tokens > 4096) else 60.0
+        timeout = cap
         if remaining is not None:
-            timeout = max(15.0, min(60.0, remaining - 5.0))
+            timeout = max(15.0, min(cap, remaining - 5.0))
         return synth_answer(
             self.config,
             query,
@@ -795,8 +932,9 @@ class Agent:
         # 渐进披露：题型专项口径按题干形态随题注入（只在命中时出现，不常驻系统提示词）。
         content = query
         long_output = signals.wants_long_answer(query)
-        # 整张表格/完整清单题需要更大的输出上限，避免 1200/3000 token 把长表截断
-        synth_max_tokens = 3600 if long_output else None
+        # 整张表格/完整清单题需要更大的输出上限：3600 对多行多列表格会在半行截断，
+        # 提到 8000（超限时 synth_answer 里再按网关报错退回 4096，并用续写补齐）。
+        synth_max_tokens = 8000 if long_output else None
         hints = prompts.query_hints(query)
         if hints:
             content = f"{query}\n\n{hints}"
@@ -817,8 +955,13 @@ class Agent:
             context.images = user_payload["images"]
 
         agent_cfg = self.config.get("agent", {}) or {}
-        max_rounds = int(agent_cfg.get("max_rounds", 6))
-        max_calls = int(agent_cfg.get("max_tool_calls", 12))
+        max_rounds, max_calls = _tool_budget(agent_cfg, long_output)
+        # 长答案的汇总要写出整张表并留出续写时间：探索阶段提前收尾，
+        # 把最后 80s 留给汇总；短答留 15s 余量即可。
+        explore_reserve = 80.0 if long_output else 15.0
+        explore_deadline = (
+            deadline - explore_reserve if deadline is not None else None
+        )
         # 推理模型（带 reasoning_content）的思考 token 也算在 max_tokens 里：
         # 1200 在多页计数类长推理上会被截断成「只有思考、没有正文/工具调用」，
         # 已有材料却拿不到最终答案。这里给每轮留足输出预算（至少 3000）。
@@ -903,11 +1046,13 @@ class Agent:
 
         for round_no in range(1, max_rounds + 1):
             trace.counters["rounds"] = round_no
-            if deadline and time.monotonic() > deadline:
+            if explore_deadline and time.monotonic() > explore_deadline:
                 trace.counters["deadline_hit"] = 1
-                bus.emit("round", "skip", "时间预算用完，直接总结")
+                bus.emit("round", "skip", "检索时间预算用完，进入汇总")
                 break
-            remaining = max(5.0, deadline - time.monotonic()) if deadline else None
+            # 工具循环这一轮最多用到「探索截止」；后面还要留给汇总（长答案还要续写）
+            call_deadline = explore_deadline or deadline
+            remaining = max(5.0, call_deadline - time.monotonic()) if call_deadline else None
             # 后半程提醒收尾：模型容易在多轮里反复换词重搜，把 token 烧在重复劳动上
             if not nudged and round_no >= max(3, max_rounds - 2) and len("\n".join(evidence)) > 9000:
                 messages.append(
@@ -1270,15 +1415,15 @@ class Agent:
                 )
 
         # 缺口自检：题干问了三项只查到两项时，定向补一轮再汇总
-        if evidence and (not deadline or deadline - time.monotonic() > 40):
+        if evidence and (not explore_deadline or explore_deadline - time.monotonic() > 25):
             gaps = find_gaps(self.config, query, evidence)
             if gaps:
                 bus.emit("round", "running", f"缺口补检索：{'、'.join(gaps)}", round=round_no + 1)
                 planned = plan_queries(self.config, query, evidence, gaps) if (
-                    not deadline or deadline - time.monotonic() > 55
+                    not explore_deadline or explore_deadline - time.monotonic() > 40
                 ) else []
                 extra, found = self._fill_gaps(
-                    query, gaps, context, bus, deadline, planned=planned
+                    query, gaps, context, bus, explore_deadline, planned=planned
                 )
                 evidence.extend(extra)
                 sources.extend(found)
@@ -1331,13 +1476,13 @@ class Agent:
                 trace.counters["ground_issues"] = len(issues)
                 bus.emit("verify", "warn", "；".join(issues[:2]))
                 fields = _issue_fields(issues)
-                if fields and (not deadline or deadline - time.monotonic() > 40):
+                if fields and (not explore_deadline or explore_deadline - time.monotonic() > 25):
                     bus.emit("round", "running", f"补证：{'、'.join(fields)}", round=round_no + 1)
                     planned = plan_queries(self.config, query, evidence, fields) if (
-                        not deadline or deadline - time.monotonic() > 55
+                        not explore_deadline or explore_deadline - time.monotonic() > 40
                     ) else []
                     extra, found = self._fill_gaps(
-                        query, fields, context, bus, deadline, planned=planned
+                        query, fields, context, bus, explore_deadline, planned=planned
                     )
                     if extra:
                         evidence.extend(extra)
@@ -1355,7 +1500,11 @@ class Agent:
 
         # 数字校验：答案里的编号/金额/人数在材料全文里找不到 → 很可能是凭印象写错的数字。
         # 让汇总模型只依据材料重出一版；新结论里未落地的数字更少才采用。
-        if final_text and evidence and (not deadline or deadline - time.monotonic() > 25):
+        # 长答案题重出整张表代价高，剩余时间不够 60s 就不重来（避免二次截断）。
+        if final_text and evidence and (
+            not deadline
+            or deadline - time.monotonic() > (60 if long_output else 25)
+        ):
             material_all = _verify_material(evidence)
             bad_numbers = _ungrounded_numbers(final_text, material_all)
             if bad_numbers:
@@ -1386,7 +1535,10 @@ class Agent:
             final_text
             and evidence
             and _weak_answer(final_text, query)
-            and (not deadline or deadline - time.monotonic() > 45)
+            and (
+                not deadline
+                or deadline - time.monotonic() > (85 if long_output else 45)
+            )
         ):
             if _wants_number(query):
                 fields = ["数值"]
@@ -1398,10 +1550,10 @@ class Agent:
                 fields = ["细节"]
             bus.emit("round", "running", f"答案未落地，再补一轮：{fields[0]}", round=round_no + 1)
             planned = plan_queries(self.config, query, evidence, fields) if (
-                not deadline or deadline - time.monotonic() > 55
+                not explore_deadline or explore_deadline - time.monotonic() > 40
             ) else []
             extra, found = self._fill_gaps(
-                query, fields, context, bus, deadline, planned=planned
+                query, fields, context, bus, explore_deadline, planned=planned
             )
             if extra:
                 evidence.extend(extra)

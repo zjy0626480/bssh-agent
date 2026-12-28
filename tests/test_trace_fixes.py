@@ -1445,6 +1445,137 @@ check(
 )
 
 
+# ---------------------------------------------------------------- 10. 长答案截断/占位/拦截页等通用修复
+# 10.1 标题里的缩写括号不能被「去说明性括注」误删（PADO 案例）
+_pado = "Medical Resource Consumption and Quality of Life in Peripheral Arterial Disease in Korea: PAD Outcomes (PADO) Research"
+_pado_tight = index._tighten_answer("Identify the research paper title based on these clues.", _pado)
+check("标题里的英文缩写括注保留", "(PADO)" in _pado_tight, _pado_tight)
+
+# 10.2 短答只是长答案被 120 字硬截断的前缀 → 交完整长答案
+_full_title = (
+    "Effective organisational change to achieve successful ITIL implementation: "
+    "Lessons learned from a multiple case study of large Australian firms"
+)
+_cut_title = _full_title[:120]
+check("short 被长度截断识别为前缀", headless_mod._short_is_cut_prefix(_cut_title, _full_title))
+check(
+    "截断的短答改交完整长答案",
+    headless_mod.pick_final_answer(
+        {"answer": {"text": _full_title}, "short_answer": _cut_title}, "What is the precise title of this paper?"
+    )
+    == _full_title,
+)
+check(
+    "正常短答不误判为截断",
+    not headless_mod._short_is_cut_prefix("短答", "短答；附加说明"),
+)
+
+# 10.3 英文题的并列答案用英文逗号
+check("英文题干识别", index._is_english_query(_pado) and not index._is_english_query("这家公司营收是多少？"))
+check(
+    "英文列表顿号改逗号",
+    index._localize_list_answer(_pado, "Alpha、Beta、Gamma", False) == "Alpha, Beta, Gamma",
+)
+check("长答案不改标点", index._localize_list_answer(_pado, "A、B", True) == "A、B")
+
+# 10.4 finish_reason=length 时续写并合并（长答案）
+from types import SimpleNamespace  # noqa: E402
+
+_orig_chat_cut = agent_mod.llm.chat
+_cut_calls: list[dict] = []
+
+
+def _fake_chat_cut(config, messages, **kwargs):
+    _cut_calls.append({"messages": list(messages), "kwargs": dict(kwargs)})
+    if len(_cut_calls) == 1:
+        return SimpleNamespace(
+            ok=True,
+            text="```markdown\n| 公司 | 代码 |\n|---|---|\n| 甲 | 6000",
+            finish_reason="length",
+        )
+    return SimpleNamespace(ok=True, text="01 |\n| 乙 | 600002 |\n```", finish_reason="stop")
+
+
+try:
+    agent_mod.llm.chat = _fake_chat_cut
+    _cut_out = agent_mod.synth_answer(
+        {"llm": {}}, _table_q, ["[web_search] 材料"], max_tokens=8000
+    )
+finally:
+    agent_mod.llm.chat = _orig_chat_cut
+check(
+    "长答案被长度截断时自动续写并合并",
+    len(_cut_calls) == 2
+    and _cut_out.endswith("| 乙 | 600002 |\n```")
+    and _cut_out.count("```") == 2
+    and _cut_calls[1]["kwargs"].get("max_tokens") == 4000,
+    f"calls={len(_cut_calls)} tail={_cut_out[-30:]!r}",
+)
+
+# 10.5 截断兜底判定：未闭合代码块 / 表格行断在半格
+check("未闭合代码块判为截断", agent_mod._looks_cut("```markdown\n| a | b |\n"))
+check(
+    "表格最后一行断在半格判为截断",
+    agent_mod._looks_cut("| a | b |\n|---|---|\n| 1 | 2 |\n| 3 |"),
+)
+check("完整表格不判截断", not agent_mod._looks_cut(_table_sample))
+
+# 10.6 全占位表格（未公开/缺省）判为弱答案，真值表格不误判
+_placeholder_table = (
+    "| 国家 | 项目名称 | 承包公司 |\n|---|---|---|\n| 未公开 | 未公开 | 未公开 |"
+)
+check("整表占位识别", agent_mod._placeholder_only_table(_placeholder_table))
+check(
+    "整表占位判弱答案",
+    agent_mod._weak_answer(_placeholder_table, "请以表格输出 2025 年项目清单"),
+)
+check("真值表格不判弱答案", not agent_mod._weak_answer(_table_sample, _table_q))
+
+# 10.7 长答案题工具预算放宽
+_budget_short = agent_mod._tool_budget({"max_rounds": 6, "max_tool_calls": 10}, False)
+_budget_long = agent_mod._tool_budget({"max_rounds": 6, "max_tool_calls": 10}, True)
+check("短答维持原工具预算", _budget_short == (6, 10), str(_budget_short))
+check("长答案题放宽轮次与工具次数", _budget_long == (8, 16), str(_budget_long))
+
+# 10.8 fetch 层：反爬/安全拦截页与错误页提示块
+_aec_page = (
+    "Australian Electoral Commission\nAs a routine security precaution, some AEC online "
+    "services will be deliberately taken offline."
+)
+_blocked = fetch_impl._blocked_page_block(_aec_page)
+check("反爬/安全拦截页给出换源提示", "反爬/安全拦截页" in _blocked, _blocked[:40])
+_api_err = "Missing Key\nYou must supply a key in the query string."
+check("缺 Key 错误页给出换源提示", "错误/无效页" in fetch_impl._blocked_page_block(_api_err))
+check("正常正文不误加拦截提示", fetch_impl._blocked_page_block("正文内容" * 400) == "")
+_prep_blocked_once = fetch_impl._prepend_blocks(_aec_page)
+_prep_blocked_twice = fetch_impl._prepend_blocks(_prep_blocked_once)
+check(
+    "拦截提示块幂等且置于正文前",
+    _prep_blocked_once.startswith("【⚠ 本页")
+    and _prep_blocked_twice.count("【⚠ 本页") == 1,
+)
+
+# 10.9 指定数据源信号与专项口径
+_aec_q = "Using https://results.aec.gov.au/, of the parties that received more than 100000 votes..."
+check("指定站点数据题命中信号", signals_mod.wants_data_source(_aec_q))
+check("普通问句不误命中数据源信号", not signals_mod.wants_data_source("2024 年某公司营收是多少？"))
+check("指定数据源口径随题注入", "指定数据源题" in prompts_mod.query_hints(_aec_q))
+check(
+    "常驻提示词含多跳链口径且共享",
+    "多跳链题" in prompts_mod.DEFAULT_SYSTEM
+    and "多跳链题" in prompts_mod.BENCH_SYSTEM_PROMPT
+    and prompts_mod.MULTIHOP_RULE in prompts_mod.STATIC_RULES,
+)
+
+
+# 10.10 汇总调用关闭适配器重试（单次汇总已用掉大部分剩余时间，重试会超时）
+_single_cfg = agent_mod._single_try_config({"llm": {"max_retries": 2, "model": "m"}})
+check(
+    "汇总调用单次尝试且保留其余配置",
+    _single_cfg["llm"]["max_retries"] == 0 and _single_cfg["llm"]["model"] == "m",
+)
+
+
 # ---------------------------------------------------------------- 汇总
 passed = sum(1 for _name, ok, _detail in results if ok)
 for name, ok, detail in results:
