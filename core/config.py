@@ -31,10 +31,12 @@ DEFAULTS: dict[str, Any] = {
         "temperature": 0.3,
         "max_tokens": 1200,
         "timeout": 60,
+        "max_retries": 1,
     },
     "agent": {
         "max_rounds": 6,
         "max_tool_calls": 12,
+        "history_chars": 30000,
         "system_prompt": "",
         "answer_style": "concise",
     },

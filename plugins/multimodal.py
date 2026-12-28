@@ -139,24 +139,33 @@ def _download_image(url: str, limit: int) -> tuple[bytes, str, str]:
     for attempt_headers in attempts:
         try:
             response = requests.get(url, timeout=20, stream=True, headers=attempt_headers)
-            status = int(getattr(response, "status_code", 0) or 0)
-            if status >= 400:
-                last_error = f"HTTP {status}"
-                continue
-            chunks, total = [], 0
-            for chunk in response.iter_content(65536):
-                total += len(chunk)
-                if total > limit:
-                    return b"", "", f"图片超过 {limit} 字节上限"
-                chunks.append(chunk)
-            raw = b"".join(chunks)
-            mime = _sniff_image(raw, response.headers.get("Content-Type") or "")
-            if not mime:
-                last_error = (
-                    f"返回的不是图片（{(response.headers.get('Content-Type') or 'unknown').split(';')[0]}）"
-                )
-                continue
-            return raw, mime, ""
+            try:
+                status = int(getattr(response, "status_code", 0) or 0)
+                if status >= 400:
+                    last_error = f"HTTP {status}"
+                    continue
+                chunks, total = [], 0
+                for chunk in response.iter_content(65536):
+                    total += len(chunk)
+                    if total > limit:
+                        return b"", "", f"图片超过 {limit} 字节上限"
+                    chunks.append(chunk)
+                raw = b"".join(chunks)
+                mime = _sniff_image(raw, response.headers.get("Content-Type") or "")
+                if not mime:
+                    last_error = (
+                        f"返回的不是图片（{(response.headers.get('Content-Type') or 'unknown').split(';')[0]}）"
+                    )
+                    continue
+                return raw, mime, ""
+            finally:
+                # 流式响应及时关闭连接，避免多轮读图把连接池占满
+                closer = getattr(response, "close", None)
+                if callable(closer):
+                    try:
+                        closer()
+                    except Exception:
+                        pass
         except Exception as exc:  # noqa: BLE001
             last_error = f"{type(exc).__name__}: {exc}"
     return b"", "", last_error or "下载失败"

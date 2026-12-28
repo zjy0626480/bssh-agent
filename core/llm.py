@@ -11,6 +11,7 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.request
@@ -40,6 +41,12 @@ class Reply:
             "error": self.error,
             "elapsed_ms": self.elapsed_ms,
         }
+
+
+# 可重试的瞬时错误：限流、网关/服务端 5xx、网络超时/连接异常
+_TRANSIENT_ERROR_RE = re.compile(
+    r"HTTP (?:429|5\d\d)\b|网络错误|timed out|超时|Connection|reset", re.I
+)
 
 
 def _post_json(url: str, payload: dict, headers: dict, timeout: float) -> tuple[dict, int]:
@@ -102,15 +109,27 @@ class OpenAIAdapter(BaseAdapter):
             payload["tool_choice"] = "auto"
 
         url = conf.get("base_url", "").rstrip("/") + "/chat/completions"
+        # 限流 / 网关 5xx / 网络抖动是瞬时故障，重试一次通常就恢复；
+        # 鉴权失败、参数错误重试也没用，直接返回，不浪费单题时间预算。
         try:
-            data, elapsed = _post_json(
-                url,
-                payload,
-                {"Authorization": f"Bearer {key}"},
-                float(timeout or conf.get("timeout", 60)),
-            )
-        except RuntimeError as exc:
-            return Reply(ok=False, error=str(exc), model=payload["model"])
+            max_retries = max(0, min(int(conf.get("max_retries", 1) or 0), 2))
+        except (TypeError, ValueError):
+            max_retries = 1
+        attempt = 0
+        while True:
+            try:
+                data, elapsed = _post_json(
+                    url,
+                    payload,
+                    {"Authorization": f"Bearer {key}"},
+                    float(timeout or conf.get("timeout", 60)),
+                )
+                break
+            except RuntimeError as exc:
+                if attempt >= max_retries or not _TRANSIENT_ERROR_RE.search(str(exc)):
+                    return Reply(ok=False, error=str(exc), model=payload["model"])
+                attempt += 1
+                time.sleep(0.6 * attempt)
 
         try:
             choice = data["choices"][0]["message"]

@@ -24,6 +24,7 @@
 5. **对外只用 index**：`tui_app.py`、`ask.py`、`bench/entry.py` 只能 `import index`，不得 `from plugins.web_search import ...`。
 6. **插件必须可失败**：任何插件抛异常都只能让本次工具调用失败，不能让 Agent 起不来或崩掉。加载失败要在 `Registry.failed` 里留痕。
 7. **改完必须测**：`tests/test_arch.py` 全绿 + 至少跑一次真实检索，才算完成。
+8. **渐进披露**：提示词只写通用规则，情境口径由「题干形态信号（`core/signals.py`）→ 工具输出钩子 / 汇总附注」按需给出；工具结果先给提示与结构化块再给长正文，长正文保留首尾；对话历史超过 `agent.history_chars` 时由 `core/agent._compact_history` 压缩旧工具输出，完整证据始终保留在 evidence 池。提示词与工具参数里不得写死具体题目、实体、站点或后端清单（后端名从配置动态生成）。
 
 ## 3. 新增一个插件
 

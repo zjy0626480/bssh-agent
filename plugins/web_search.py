@@ -8,12 +8,15 @@ from __future__ import annotations
 
 import os
 
+from core import signals
 from core.types import ToolResult, ToolSpec
 
 from . import search_impl
 
 NAME = "web_search"
 _SETTINGS: dict = {}
+# 工具返回给模型的检索结果上限（字符）；提示类钩子放在正文之前，不会被长列表挤掉
+CONTENT_LIMIT = 2800
 
 
 def setup(settings: dict) -> None:
@@ -73,9 +76,10 @@ def _handle(args: dict, ctx) -> ToolResult:
     if not query:
         return ToolResult(ok=False, error="query 不能为空")
 
-    limit = int(args.get("limit") or _SETTINGS.get("limit") or 5)
+    limit = max(1, min(int(args.get("limit") or _SETTINGS.get("limit") or 5), 10))
     backends = args.get("backends") or _SETTINGS.get("backends")
     timeout = float(args.get("timeout") or _SETTINGS.get("timeout") or 12)
+    timeout = max(2.0, min(timeout, 30.0))
 
     report = search_impl.search(
         query,
@@ -99,18 +103,31 @@ def _handle(args: dict, ctx) -> ToolResult:
             error = f"{error}\n{hook}"
         return ToolResult(ok=False, error=error, data={"report": report})
 
-    lines = [f"共 {len(report['results'])} 条（{search_impl.describe_backends(report)}）"]
+    # 提示类内容（换条路钩子 / 自动改词 / 跑题 / 时点提醒）统一排在结果清单之前，
+    # 结果清单太长被截断时也不会把提示切掉（渐进披露：先告诉模型怎么用，再给数据）。
+    head = [f"共 {len(report['results'])} 条（{search_impl.describe_backends(report)}）"]
     if hook:
-        lines.append(hook)
+        head.append(hook)
     if report.get("retried"):
         # 检索层自己把长问句换成了短查询：告诉模型一声，避免它以为原查询也命中了
-        lines.append(f"（原查询没有可用结果，已自动改用「{report['retried']}」重搜）")
+        head.append(f"（原查询没有可用结果，已自动改用「{report['retried']}」重搜）")
     if report.get("offtopic"):
         # 引擎把长查询拆字时，返回的是一堆同字词条。与其让模型硬读，不如让它换短词重搜。
-        lines.append(
+        head.append(
             "⚠ 这批结果疑似没命中题干主体，请改用 2-8 个字的实体名单独重搜，"
             "或用 site: 限定到具体站点后再补属性词。"
         )
+    # 时点快照钩子：题干带截止日、问累计数/排名时，提醒模型当前页面值可能已变，
+    # 要核对指定日的快照。钩子挂在工具返回里，不写进系统提示词，避免定向注入。
+    original_q = getattr(ctx, "query", "") or ""
+    if signals.wants_snapshot(original_q):
+        head.append(
+            "【时点提醒】这题问的是「截至某日」的快照值，实时页面可能已经变化。"
+            "若结果里有具体页面的网址，可用网页存档工具按该日期取历史快照核对；"
+            "有多个带日期的数值时，取与题干日期最接近的那个，别用当前值代替。"
+        )
+    head_text = "\n".join(head)
+    rows: list[str] = []
     for index, item in enumerate(report["results"], 1):
         marks = []
         if item.get("official"):
@@ -118,29 +135,33 @@ def _handle(args: dict, ctx) -> ToolResult:
         if item.get("date"):
             marks.append(item["date"])
         tag = f"〔{'·'.join(marks)}〕" if marks else ""
-        lines.append(
+        rows.append(
             f"{index}. {tag}{item['title']} [{'/'.join(item.get('sources', []))}]\n"
             f"   {item['url']}\n   {' '.join((item.get('snippet') or '').split())[:340]}"
         )
-    # 时点快照钩子：题干带截止日、问累计数/排名时，提醒模型当前页面值可能已变，
-    # 要核对指定日的快照。钩子挂在工具返回里，不写进系统提示词，避免定向注入。
-    original_q = getattr(ctx, "query", "") or ""
-    if search_impl.wants_snapshot(original_q):
-        lines.append(
-            "【时点提醒】这题问的是「截至某日」的快照值，实时页面可能已经变化。"
-            "若结果里有具体页面的网址，可用网页存档工具按该日期取历史快照核对；"
-            "有多个带日期的数值时，取与题干日期最接近的那个，别用当前值代替。"
-        )
-    return ToolResult(ok=True, content="\n".join(lines)[:2800], data={"report": report})
+    body = "\n".join(rows)
+    budget = max(800, CONTENT_LIMIT - len(head_text))
+    content = head_text + ("\n" + body[:budget] if body else "")
+    return ToolResult(ok=True, content=content, data={"report": report})
+
+
+def _backend_names() -> list[str]:
+    """当前配置启用的检索后端名（工具描述动态生成，不在 schema 里写死后端清单）。"""
+    names = _SETTINGS.get("backends") or []
+    if isinstance(names, str):
+        names = [part.strip() for part in names.split(",") if part.strip()]
+    return [str(name) for name in names if str(name).strip()]
 
 
 def tools() -> list[ToolSpec]:
+    backend_names = _backend_names()
+    backend_note = f"（当前后端：{' / '.join(backend_names)}，每次调用并行使用全部后端）" if backend_names else ""
     return [
         ToolSpec(
             name="web_search",
             description=(
-                "多搜索引擎并行检索并按 RRF 融合排序，返回标题、URL 和摘要。"
-                "信息不足、需要最新事实时调用。"
+                "多搜索引擎并行检索并按 RRF 融合排序，返回标题、URL 和摘要"
+                f"{backend_note}。信息不足、需要最新事实时调用。"
             ),
             parameters={
                 "type": "object",
@@ -150,12 +171,7 @@ def tools() -> list[ToolSpec]:
                         "description": "检索关键词：2-8 个字，主体名 + 属性词（如「某某 就读学校」"
                         "「某某 2025 年报 营收」），不要整句复述题干",
                     },
-                    "limit": {"type": "integer", "description": "返回条数，默认 5"},
-                    "backends": {
-                        "type": "array",
-                        "items": {"type": "string"},
-                        "description": "可选，指定后端：bocha / firecrawl / tavily / bing / bing-global / duckduckgo",
-                    },
+                    "limit": {"type": "integer", "description": "返回条数，默认 5，上限 10"},
                 },
                 "required": ["query"],
             },

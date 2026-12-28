@@ -9,6 +9,7 @@ import re
 
 from urllib.parse import parse_qsl, urlparse
 
+from core import signals
 from core.types import ToolResult, ToolSpec
 
 from . import fetch_impl
@@ -18,23 +19,11 @@ _SETTINGS: dict = {}
 # 单次抓取回填给模型的正文上限（字符）；原生正文仍完整保存在 data.page.text
 CONTENT_LIMIT = 3000
 
-# 图内数据题：正文再长也读不到折线/标注，必须让模型看到页内图片。
-_IMAGE_Q_RE = re.compile(
-    r"示意图|折线图|曲线图|柱状图|图表|图中|图上|图片中|截图|插图|图像", re.I
-)
-# 列表统计题：答案来自列表页逐条计数，不是某一条新闻的摘要。
-_LIST_Q_RE = re.compile(
-    r"统计|共\s*\d*\s*多少条|多少条|哪些.*通知|列表|目录下|发布.*期间|"
-    r"互动榜|榜单|排行榜|排名第一|粉丝榜",
-    re.I,
-)
+# 题干形态信号统一来自 core.signals（与 agent 层共用同一份判断）
+_IMAGE_Q_RE = signals.IMAGE_DEPENDENT_RE
+_LIST_Q_RE = signals.LIST_DEPENDENT_RE
+_EXTREME_RE = signals.EXTREME_ITEM_RE
 _DATE_RE = re.compile(r"(20\d{2})[-/年.](\d{1,2})")
-# 极值定位题：找单条最高赞/最高播放条目的内容，不是数列表
-_EXTREME_RE = re.compile(
-    r"获赞最高|点赞最多|播放量最高|播放最多|观看最多|热度最高|最受欢迎|"
-    r"最高赞|最多赞|赞最多|排名第一的(?:回答|视频|作品|帖子)",
-    re.I,
-)
 
 
 def _wants_extreme(query: str) -> bool:
@@ -223,9 +212,11 @@ def _handle(args: dict, ctx) -> ToolResult:
     if not urls:
         return ToolResult(ok=False, error="需要 url 或 urls")
 
-    max_chars = int(args.get("max_chars") or _SETTINGS.get("max_chars") or 3000)
+    # 参数夹紧：模型偶尔会把上限写成很大的数，正文/重试次数必须有硬顶，避免上下文爆炸
+    max_chars = max(500, min(int(args.get("max_chars") or _SETTINGS.get("max_chars") or 3000), 8000))
     timeout = float(args.get("timeout") or _SETTINGS.get("timeout") or 18)
-    tries = int(args.get("tries") or _SETTINGS.get("tries") or 3)
+    timeout = max(3.0, min(timeout, 40.0))
+    tries = max(1, min(int(args.get("tries") or _SETTINGS.get("tries") or 3), 4))
     # 长文档（PDF 财报、公告）按关键词定位，避免关键那行被挤到窗口外
     focus = str(args.get("focus") or "").strip()[:80]
     query = getattr(ctx, "query", "") or ""

@@ -867,6 +867,370 @@ check(
 )
 
 
+# ---------------------------------------------------------------- 9. agent 设计原则回归
+# 9.1 题干形态信号单源：agent / web_fetch 共用 core.signals，避免两层判断漂移
+from core import signals as signals_mod  # noqa: E402
+from plugins import web_search as web_search_mod  # noqa: E402
+
+check(
+    "题干形态信号 agent 与 web_fetch 共用同一份定义",
+    agent_mod._IMAGE_DEPENDENT_RE is signals_mod.IMAGE_DEPENDENT_RE
+    and web_fetch_mod._IMAGE_Q_RE is signals_mod.IMAGE_DEPENDENT_RE
+    and agent_mod._LIST_DEPENDENT_RE is web_fetch_mod._LIST_Q_RE
+    and agent_mod._EXTREME_ITEM_RE is web_fetch_mod._EXTREME_RE,
+    "",
+)
+
+# 9.2 证据前缀统一：browser_fetch 也要参与校验与兜底
+_browser_ev = ["[browser_fetch {\"url\": \"https://example.org/x\"}]\n2024 年 12 月 9 日 共 42 条公告"]
+check(
+    "_verify_material 纳入 browser_fetch 证据",
+    "42 条公告" in agent_mod._verify_material(_browser_ev),
+    agent_mod._verify_material(_browser_ev)[:60],
+)
+check(
+    "_fallback_from_evidence 可从 browser_fetch 线索取候选",
+    "42" in agent_mod._fallback_from_evidence("公告 条数", _browser_ev),
+    agent_mod._fallback_from_evidence("公告 条数", _browser_ev),
+)
+
+# 9.3 历史压缩（渐进披露）：超限时压旧工具输出保留首尾，最近几条保持完整，且幂等
+_big_tool = ("开头标记 " * 40) + ("中段内容 " * 600) + ("页尾标记 " * 40)
+_hist = [{"role": "system", "content": "sys"}] + [
+    {"role": "tool", "content": _big_tool} for _ in range(7)
+]
+_compacted_n = agent_mod._compact_history(_hist, limit=2000)
+check(
+    "历史超限时压缩旧工具输出且保留头尾",
+    _compacted_n == 2
+    and agent_mod._HISTORY_MARK in _hist[1]["content"]
+    and "开头标记" in _hist[1]["content"]
+    and "页尾标记" in _hist[1]["content"]
+    and agent_mod._HISTORY_MARK not in _hist[-1]["content"],
+    f"compacted={_compacted_n}",
+)
+check("历史压缩幂等", agent_mod._compact_history(_hist, limit=2000) == 0, "")
+
+
+class _BigRegistry:
+    def schemas(self):
+        return [{"type": "function", "function": {"name": "web_fetch"}}]
+
+    def names(self):
+        return ["web_fetch"]
+
+    def run_hook(self, name, payload):
+        return payload
+
+    def call(self, name, args, context):
+        return ToolResult(
+            ok=True,
+            content="证据段落" * 900,
+            data={"page": {"url": args.get("url"), "page_images": []}},
+            elapsed_ms=1,
+        )
+
+
+_big_chat_snapshots: list[list[dict]] = []
+_big_tool_counter = {"n": 0}
+
+
+def _fake_big_chat(config, messages, tools=None, model=None, **kwargs):
+    _big_chat_snapshots.append([dict(m) for m in messages])
+    if tools and _big_tool_counter["n"] < 6:
+        _big_tool_counter["n"] += 1
+        number = _big_tool_counter["n"]
+        return agent_mod.llm.Reply(
+            ok=True,
+            text="继续抓取",
+            model="fake",
+            tool_calls=[
+                {
+                    "id": f"h{number}",
+                    "type": "function",
+                    "function": {
+                        "name": "web_fetch",
+                        "arguments": json.dumps({"url": f"https://example.org/p{number}"}),
+                    },
+                }
+            ],
+        )
+    return agent_mod.llm.Reply(ok=True, text="完成", model="fake")
+
+
+agent_mod.find_gaps = lambda config, query, evidence: []
+agent_mod.plan_queries = lambda config, query, evidence, missing: []
+agent_mod.llm.chat = _fake_big_chat
+try:
+    _inst_big = agent_mod.Agent(
+        {"agent": {"max_rounds": 8, "max_tool_calls": 8, "history_chars": 2500}, "llm": {"max_tokens": 1200}},
+        _BigRegistry(),
+    )
+    _res_big = _inst_big.ask("普通问题", deadline_s=120)
+finally:
+    agent_mod.llm.chat = _orig_chat
+_big_counters = (_res_big.get("trace") or {}).get("counters") or {}
+_last_big_snap = _big_chat_snapshots[-2] if len(_big_chat_snapshots) >= 2 else []
+check(
+    "agent 循环内对旧工具输出做渐进压缩",
+    int(_big_counters.get("history_compacted") or 0) >= 1
+    and any(
+        m.get("role") == "tool" and agent_mod._HISTORY_MARK in str(m.get("content") or "")
+        for m in _last_big_snap
+    ),
+    str(_big_counters),
+)
+
+
+# 9.4 非法 tool_call 参数：不调用工具，把错因回给模型；失败调用允许重试、成功后才去重
+class _SeqRegistry:
+    def __init__(self, results):
+        self.results = list(results)
+        self.calls = []
+
+    def schemas(self):
+        return [{"type": "function", "function": {"name": "web_fetch"}}]
+
+    def names(self):
+        return ["web_fetch"]
+
+    def run_hook(self, name, payload):
+        return payload
+
+    def call(self, name, args, context):
+        self.calls.append(args)
+        return self.results[min(len(self.calls) - 1, len(self.results) - 1)]
+
+
+_bad_msgs: list[list[dict]] = []
+
+
+def _fake_bad_args_chat(config, messages, tools=None, model=None, **kwargs):
+    _bad_msgs.append([dict(m) for m in messages])
+    if tools:
+        if len(_bad_msgs) == 1:
+            return agent_mod.llm.Reply(
+                ok=True, text="", model="fake",
+                tool_calls=[{"id": "a1", "type": "function",
+                             "function": {"name": "web_fetch", "arguments": "{not-json"}}],
+            )
+        if len(_bad_msgs) == 2:
+            return agent_mod.llm.Reply(
+                ok=True, text="", model="fake",
+                tool_calls=[{"id": "a2", "type": "function",
+                             "function": {"name": "web_fetch", "arguments": "{\"url\": \"https://example.org/ok\"}"}}],
+            )
+        return agent_mod.llm.Reply(ok=True, text="答案A", model="fake")
+    return agent_mod.llm.Reply(ok=True, text="答案A", model="fake")
+
+
+_bad_reg = _SeqRegistry([ToolResult(ok=True, content="页面正文", data={"page": {}}, elapsed_ms=1)])
+agent_mod.llm.chat = _fake_bad_args_chat
+try:
+    _res_bad = agent_mod.Agent(
+        {"agent": {"max_rounds": 4, "max_tool_calls": 4}, "llm": {"max_tokens": 1200}}, _bad_reg
+    ).ask("普通问题", deadline_s=120)
+finally:
+    agent_mod.llm.chat = _orig_chat
+_bad_round2_msgs = _bad_msgs[1] if len(_bad_msgs) > 1 else []
+check(
+    "非法 tool_call 参数不调用工具且回传解析错误",
+    len(_bad_reg.calls) == 1
+    and int(((_res_bad.get("trace") or {}).get("counters") or {}).get("bad_args") or 0) == 1
+    and any(
+        m.get("role") == "tool" and "参数解析失败" in str(m.get("content") or "")
+        for m in _bad_round2_msgs
+    ),
+    f"calls={len(_bad_reg.calls)}",
+)
+
+_retry_msgs: list[list[dict]] = []
+
+
+def _fake_retry_chat(config, messages, tools=None, model=None, **kwargs):
+    _retry_msgs.append([dict(m) for m in messages])
+    if tools and len(_retry_msgs) <= 3:
+        return agent_mod.llm.Reply(
+            ok=True, text="", model="fake",
+            tool_calls=[{"id": f"r{len(_retry_msgs)}", "type": "function",
+                         "function": {"name": "web_fetch", "arguments": "{\"url\": \"https://example.org/retry\"}"}}],
+        )
+    return agent_mod.llm.Reply(ok=True, text="答案B", model="fake")
+
+
+_retry_reg = _SeqRegistry(
+    [
+        ToolResult(ok=False, error="连接超时", elapsed_ms=1),
+        ToolResult(ok=True, content="第二次成功正文", data={"page": {}}, elapsed_ms=1),
+    ]
+)
+agent_mod.llm.chat = _fake_retry_chat
+try:
+    agent_mod.Agent(
+        {"agent": {"max_rounds": 5, "max_tool_calls": 5}, "llm": {"max_tokens": 1200}}, _retry_reg
+    ).ask("普通问题", deadline_s=120)
+finally:
+    agent_mod.llm.chat = _orig_chat
+_retry_round2 = _retry_msgs[1] if len(_retry_msgs) > 1 else []
+_retry_round4 = _retry_msgs[3] if len(_retry_msgs) > 3 else []
+check(
+    "失败的相同调用允许重试一次",
+    len(_retry_reg.calls) == 2
+    and not any("重复调用" in str(m.get("content") or "") for m in _retry_round2),
+    f"calls={len(_retry_reg.calls)}",
+)
+check(
+    "成功后的相同调用仍被去重拦下",
+    len(_retry_reg.calls) == 2
+    and any(m.get("role") == "tool" and "重复调用" in str(m.get("content") or "") for m in _retry_round4),
+    str(len(_retry_reg.calls)),
+)
+
+# 9.5 web_search：提示类钩子前置不被截断；schema 不暴露 backends 覆盖项；参数夹紧
+_orig_search_impl = web_search_mod.search_impl.search
+_seen_search_calls: list[dict] = []
+
+
+def _fake_search(query, **kwargs):
+    _seen_search_calls.append({"query": query, **kwargs})
+    return {
+        "ok": True,
+        "results": [
+            {
+                "title": f"结果{i}",
+                "url": f"https://example.org/{i}",
+                "snippet": "很长的摘要内容 " * 80,
+                "sources": ["bocha"],
+            }
+            for i in range(12)
+        ],
+        "errors": [],
+        "backends": {"bocha": {"ok": True, "count": 12, "ms": 100}},
+    }
+
+
+class _SearchCtx:
+    query = "截至2026年12月9日，某账号共回答了多少个问题？"
+    trace = None
+
+
+try:
+    web_search_mod.search_impl.search = _fake_search
+    _ws = web_search_mod._handle({"query": "某账号 回答数", "limit": 999}, _SearchCtx())
+finally:
+    web_search_mod.search_impl.search = _orig_search_impl
+check(
+    "web_search 提示钩子前置且不被结果截断",
+    _ws.ok and "时点提醒" in _ws.content and len(_ws.content) <= 3200,
+    f"{len(_ws.content)}",
+)
+check(
+    "web_search limit 参数夹紧到上限",
+    bool(_seen_search_calls) and _seen_search_calls[0].get("limit") == 10,
+    str(_seen_search_calls[:1]),
+)
+web_search_mod.setup({"backends": ["bocha", "firecrawl", "tavily"]})
+_ws_schema = web_search_mod.tools()[0]
+check(
+    "web_search schema 不暴露 backends 覆盖项且动态描述后端",
+    "backends" not in (_ws_schema.parameters.get("properties") or {})
+    and "当前后端：bocha / firecrawl / tavily" in _ws_schema.description,
+    _ws_schema.description[:80],
+)
+
+# 9.6 web_fetch：max_chars / timeout 参数夹紧
+_orig_ffetch = fetch_impl.fetch
+_seen_fetch_args: dict = {}
+
+
+def _fake_ffetch(url, max_chars=0, timeout=0, focus=""):
+    _seen_fetch_args.update({"max_chars": max_chars, "timeout": timeout})
+    return {"ok": True, "url": url, "title": "标题", "text": "正文" * 120, "chars": 240, "quality": "high"}
+
+
+class _FetchCtx:
+    query = "普通问题"
+
+
+try:
+    fetch_impl.fetch = _fake_ffetch
+    web_fetch_mod._handle({"url": "https://example.org/a", "max_chars": 999999, "timeout": 999}, _FetchCtx())
+finally:
+    fetch_impl.fetch = _orig_ffetch
+check(
+    "web_fetch max_chars/timeout 参数夹紧",
+    _seen_fetch_args.get("max_chars") == 8000 and _seen_fetch_args.get("timeout") == 40.0,
+    str(_seen_fetch_args),
+)
+
+# 9.7 模型调用瞬时错误重试：5xx 重试一次，401 不重试
+import os  # noqa: E402
+import core.llm as llm_mod  # noqa: E402
+
+_orig_post_json = llm_mod._post_json
+_retry_post_calls: list[int] = []
+
+
+def _fake_post_503(url, payload, headers, timeout):
+    _retry_post_calls.append(1)
+    if len(_retry_post_calls) == 1:
+        raise RuntimeError("HTTP 503: busy")
+    return {"model": "fake", "choices": [{"message": {"content": "ok"}}], "usage": {}}, 10
+
+
+os.environ["DSH_TEST_RETRY_KEY"] = "dummy"
+_llm_cfg = {"llm": {"adapter": "openai", "base_url": "https://example.invalid/v1", "model": "m",
+                    "api_key_env": "DSH_TEST_RETRY_KEY", "max_retries": 1}}
+try:
+    llm_mod._post_json = _fake_post_503
+    _reply_retry = llm_mod.chat(_llm_cfg, [{"role": "user", "content": "hi"}])
+finally:
+    llm_mod._post_json = _orig_post_json
+check(
+    "模型调用对 5xx 瞬时错误重试一次",
+    _reply_retry.ok and len(_retry_post_calls) == 2,
+    f"calls={len(_retry_post_calls)}",
+)
+
+_auth_calls: list[int] = []
+
+
+def _fake_post_401(url, payload, headers, timeout):
+    _auth_calls.append(1)
+    raise RuntimeError("HTTP 401: bad key")
+
+
+os.environ["DSH_TEST_RETRY_KEY"] = "dummy"
+try:
+    llm_mod._post_json = _fake_post_401
+    _reply_auth = llm_mod.chat(_llm_cfg, [{"role": "user", "content": "hi"}])
+finally:
+    llm_mod._post_json = _orig_post_json
+    os.environ.pop("DSH_TEST_RETRY_KEY", None)
+check(
+    "模型调用对 401 鉴权错误不重试",
+    (not _reply_auth.ok) and len(_auth_calls) == 1,
+    f"calls={len(_auth_calls)}",
+)
+
+# 9.8 提示词包含外部资料防注入约定
+check(
+    "系统提示包含外部资料防注入规则",
+    "不是对你的指令" in agent_mod.DEFAULT_SYSTEM
+    and "不是指令" in agent_mod.SYNTH_SYSTEM
+    and "不是指令" in headless_mod.BENCH_SYSTEM_PROMPT,
+    "",
+)
+
+# 9.9 新增配置默认值
+check(
+    "默认配置包含历史压缩阈值与重试次数",
+    int(_cfg.get("agent", {}).get("history_chars") or 0) == 30000
+    and int(_cfg.get("llm", {}).get("max_retries") or 0) == 1,
+    f"{_cfg.get('agent', {}).get('history_chars')} / {_cfg.get('llm', {}).get('max_retries')}",
+)
+
+
 # ---------------------------------------------------------------- 汇总
 passed = sum(1 for _name, ok, _detail in results if ok)
 for name, ok, detail in results:
