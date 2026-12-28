@@ -202,6 +202,13 @@ SPECIFIED_DATA_RULE = (
     "拿到表后按题干每个筛选条件逐项过滤再作答，不要凭印象选一个年份或一个条目。"
 )
 
+RIDDLE_RULE = (
+    "多线索/条件排除题：先把每条线索单独拆成可检索的候选（人物、作品、年份、机构），"
+    "挑最独特、最容易唯一命中的一条线索先搜，得到一个或几个候选实体；"
+    "再用其余线索逐条检索核对、排除不满足的候选，直到每条线索都能在材料里对应上。"
+    "不要整段题干一起搜，也不要把只满足部分线索、看起来眼熟的候选直接当答案。"
+)
+
 # 常驻系统提示词的只有「任何题都适用」的通用工作方式（约 1.6k 字，较旧版减半）。
 STATIC_RULES = (
     TIME_RULE,
@@ -230,6 +237,7 @@ SHAPE_HINTS = (
     (signals.wants_image, IMAGE_RULE + " " + CHART_RULE),
     (signals.wants_domain, DOMAIN_HINT),
     (signals.wants_long_answer, LONG_OUTPUT_RULE),
+    (signals.wants_riddle, RIDDLE_RULE),
 )
 
 

@@ -15,8 +15,10 @@
 from __future__ import annotations
 
 import re
+import time
 from typing import Any
 
+from core import answers
 from core import config as _config
 from core import signals
 from core.agent import Agent
@@ -146,7 +148,7 @@ def _weak(answer: str) -> bool:
     return any(marker in lowered for marker in markers)
 
 
-def _rewrite_query(config: dict, question: str) -> str:
+def _rewrite_query(config: dict, question: str, timeout: float = 12.0) -> str:
     """让模型把中文问句压成一条检索关键词（专有名词保留，字段译成英文）。"""
     from core import llm
 
@@ -162,27 +164,35 @@ def _rewrite_query(config: dict, question: str) -> str:
         ],
         temperature=0.0,
         max_tokens=60,
-        timeout=25.0,
+        timeout=max(2.0, timeout),
     )
     return (reply.text or "").strip().strip('"').replace("\n", " ")[:120] if reply.ok else ""
 
 
-def _seed_answer(config: dict, question: str) -> str:
+def _seed_answer(config: dict, question: str, timeout: float = 12.0) -> str:
     """预检索：直接向搜索服务要一个带引用的初步答案。
 
     中文问句常把服务问出退化文本，所以答案不可用时改写关键词再问一次；
-    两轮都拿不到就返回空串，让 agent 正常检索。
+    两轮都拿不到就返回空串，让 agent 正常检索。整个预检索受 timeout 约束：
+    它发生在 agent 计时之外，不设上限就会把整题时间预算悄悄吃掉。
     """
     from plugins import search_impl
 
-    first = search_impl.quick_answer(question)
+    deadline = time.monotonic() + max(3.0, float(timeout))
+
+    def left(cap: float) -> float:
+        return max(1.5, min(cap, deadline - time.monotonic()))
+
+    first = search_impl.quick_answer(question, timeout=left(6.0))
     answer = (first.get("answer") or "").strip()
     if answer and not _degenerate(answer) and not _weak(answer):
         return answer[:1200]
 
-    rewritten = _rewrite_query(config, question)
-    if rewritten:
-        second = search_impl.quick_answer(rewritten)
+    if time.monotonic() >= deadline - 1.5:
+        return answer[:1200] if answer and not _degenerate(answer) else ""
+    rewritten = _rewrite_query(config, question, timeout=left(5.0))
+    if rewritten and time.monotonic() < deadline - 1.0:
+        second = search_impl.quick_answer(rewritten, timeout=left(5.0))
         better = (second.get("answer") or "").strip()
         if better and not _degenerate(better):
             return better[:1200]
@@ -457,16 +467,27 @@ def run_agent(
     config = config or load_config()
     if system_prompt:
         config.setdefault("agent", {})["system_prompt"] = system_prompt
+    started = time.monotonic()
     registry = Registry(config).load_plugins()
     images = extract_images(query)
+    long_output = signals.wants_long_answer(query)
     seed = ""
-    if config.get("agent", {}).get("use_quick_answer", True):
-        # 预检索：去掉题干里的图片标记，只留文字问句
+    if config.get("agent", {}).get("use_quick_answer", True) and not long_output:
+        # 预检索只在短答题上有意义：它是单段摘要，给不出整张表格/完整清单，
+        # 跑在 agent 计时之外还会悄悄吃掉 10-30s（平台 180s 硬限）。
         text_query = re.sub(r"!\[[^\]]*\]\([^)]*\)", " ", query)
         text_query = re.sub(r"https?://\S+", " ", text_query).strip()
-        seed = _seed_answer(config, text_query)
+        seed_budget = 12.0
+        if deadline_s:
+            seed_budget = min(seed_budget, deadline_s * 0.12)
+        if seed_budget >= 4.0:
+            seed = _seed_answer(config, text_query, timeout=seed_budget)
+    # 预检索耗时计入整题预算，避免「预检索 20s + agent 150s」把平台 180s 吃满
+    agent_deadline = None
+    if deadline_s:
+        agent_deadline = max(3.0, deadline_s - (time.monotonic() - started))
     raw = Agent(config, registry).ask(
-        query, images=images, on_event=on_event, deadline_s=deadline_s, seed=seed
+        query, images=images, on_event=on_event, deadline_s=agent_deadline, seed=seed
     )
     text = (raw.get("answer") or "").strip()
     degraded = False
@@ -475,8 +496,8 @@ def run_agent(
     if not text and seed:
         text = seed.strip()
         degraded = True
+    text = answers.clean_answer_text(text, query)
     text = _normalize_units(query, text)
-    long_output = signals.wants_long_answer(query)
     if not long_output and not _looks_structured_output(text):
         text = _tighten_answer(query, text)
     short = text if long_output else extract_short_answer(text)

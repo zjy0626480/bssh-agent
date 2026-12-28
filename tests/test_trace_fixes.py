@@ -1404,9 +1404,10 @@ _long_res = {
     "answer": {"text": _table_sample},
     "short_answer": "markdown | 公司名称 | 股票代码 |",
 }
+_table_plain = _table_sample.replace("```markdown\n", "").replace("\n```", "")
 check(
-    "表格题 pick_final_answer 交完整长答案",
-    headless_mod.pick_final_answer(_long_res, _table_q) == _table_sample,
+    "表格题 pick_final_answer 交完整长答案并去代码围栏",
+    headless_mod.pick_final_answer(_long_res, _table_q) == _table_plain,
     headless_mod.pick_final_answer(_long_res, _table_q)[:60],
 )
 check(
@@ -1531,10 +1532,14 @@ check(
 )
 check("真值表格不判弱答案", not agent_mod._weak_answer(_table_sample, _table_q))
 
-# 10.7 长答案题工具预算放宽
+# 10.7 长答案题工具预算放宽；未配置时默认 7 轮/12 次（旧 6 轮/10 次在难逻辑题上提前耗尽）
+_budget_default = agent_mod._tool_budget({}, False)
+_budget_long_default = agent_mod._tool_budget({}, True)
+check("默认工具预算 7 轮/12 次", _budget_default == (7, 12), str(_budget_default))
+check("长答案默认预算 8 轮/16 次", _budget_long_default == (8, 16), str(_budget_long_default))
 _budget_short = agent_mod._tool_budget({"max_rounds": 6, "max_tool_calls": 10}, False)
 _budget_long = agent_mod._tool_budget({"max_rounds": 6, "max_tool_calls": 10}, True)
-check("短答维持原工具预算", _budget_short == (6, 10), str(_budget_short))
+check("短答沿用配置预算", _budget_short == (6, 10), str(_budget_short))
 check("长答案题放宽轮次与工具次数", _budget_long == (8, 16), str(_budget_long))
 
 # 10.8 fetch 层：反爬/安全拦截页与错误页提示块
@@ -1574,6 +1579,242 @@ check(
     "汇总调用单次尝试且保留其余配置",
     _single_cfg["llm"]["max_retries"] == 0 and _single_cfg["llm"]["model"] == "m",
 )
+
+
+# ---------------------------------------------------------------- 11. 复测前终检：答案碎片、重复抓取、预检索耗时
+import time  # noqa: E402
+
+from core import answers as answers_mod  # noqa: E402
+from core.types import ToolContext  # noqa: E402
+from plugins import web_fetch as web_fetch_mod  # noqa: E402
+
+# 11.1 最终答案清理：去代码围栏、去引用链接包装、清碎片
+_frag_url = "0\\]](https://en.wikipedia.org/wiki/Nicole_Kidman_on_screen_and_stage#cite_note-20)"
+check(
+    "最终答案清理：表格去代码围栏",
+    answers_mod.clean_answer_text(_table_sample, _table_q) == _table_plain,
+    answers_mod.clean_answer_text(_table_sample, _table_q)[:30],
+)
+check(
+    "最终答案清理：旧链路 markdown 前缀去掉",
+    answers_mod.clean_answer_text("markdown | A | B |\n|---|---|\n| 1 | 2 |", _table_q).startswith("| A |"),
+)
+check(
+    "最终答案清理：句中引用链接保留标签文本",
+    answers_mod.clean_answer_text(
+        "公司名称是甲公司（来源：[链接](https://example.com/a)）。", "公司名称是什么？"
+    )
+    == "公司名称是甲公司（来源：链接）。",
+)
+check(
+    "最终答案清理：非网址题纯链接改交标签文本",
+    answers_mod.clean_answer_text(
+        "[Cost of the 2004 federal election](https://www.aec.gov.au/x)", "List these parties"
+    )
+    == "Cost of the 2004 federal election",
+)
+check(
+    "最终答案清理：网址题保留裸 URL",
+    answers_mod.clean_answer_text(
+        "[官网](https://www.example.org/)", "What is the official website of the event?"
+    )
+    == "https://www.example.org/",
+)
+check("最终答案清理：整段引用碎片清空", answers_mod.clean_answer_text(_frag_url, _table_q) == "")
+
+# 11.2 坏答案判定：只拦碎片，不误伤正常短答
+check("引用碎片判为坏答案", answers_mod.looks_broken_answer(_frag_url, _table_q))
+check(
+    "非网址题的纯链接判为坏答案",
+    answers_mod.looks_broken_answer(
+        "[Cost of the 2004 federal election](https://www.aec.gov.au/x)", "List these parties"
+    ),
+)
+check("年份短答不误判", not answers_mod.looks_broken_answer("2017", "In which year?"))
+check("日期短答不误判", not answers_mod.looks_broken_answer("1969-10-15", "只返回日期"))
+_check_q16 = "What is the official website of the event?"
+check(
+    "网址题的 URL 答案不误判",
+    not answers_mod.looks_broken_answer("https://www.arfrowing.com/", _check_q16),
+)
+check("非网址题的裸 URL 判为坏答案", answers_mod.looks_broken_answer("https://www.example.com/x", "谁提出？"))
+check(
+    "表格题的无表格短句判为坏答案",
+    answers_mod.looks_broken_answer("未公开", "请以表格输出全部项目"),
+)
+check("正常表格不判坏答案", not answers_mod.looks_broken_answer(_table_plain, _table_q))
+check("正常句子不判坏答案", not answers_mod.looks_broken_answer("亚洲金融危机", "1997 年发生了什么？"))
+check(
+    "碎片答案判为弱答案触发补检索",
+    agent_mod._weak_answer(_frag_url, _table_q),
+)
+
+# 11.3 长表格输出开头就是碎片：丢弃碎片从头重出，不从碎片续写
+_orig_chat_restart = agent_mod.llm.chat
+_restart_calls: list[dict] = []
+
+
+def _fake_chat_restart(config, messages, **kwargs):
+    _restart_calls.append({"messages": list(messages), "kwargs": dict(kwargs)})
+    if len(_restart_calls) == 1:
+        return SimpleNamespace(ok=True, text=_frag_url, finish_reason="length")
+    return SimpleNamespace(ok=True, text=_table_plain, finish_reason="stop")
+
+
+try:
+    agent_mod.llm.chat = _fake_chat_restart
+    _restart_out = agent_mod.synth_answer(
+        {"llm": {}}, _table_q, ["[web_search] 材料"], timeout=30.0, max_tokens=8000
+    )
+finally:
+    agent_mod.llm.chat = _orig_chat_restart
+_restart_second_prompt = (
+    _restart_calls[1]["messages"][1]["content"] if len(_restart_calls) > 1 else ""
+)
+check(
+    "长答案碎片开头时从头重出而不是续写",
+    len(_restart_calls) == 2
+    and _restart_out == _table_plain
+    and "从头完整输出" in _restart_second_prompt
+    and not any(m.get("role") == "assistant" for m in _restart_calls[1]["messages"]),
+    f"calls={len(_restart_calls)} out={_restart_out[:30]!r}",
+)
+
+# 11.4 时间预算用尽后不再发必定超时的汇总调用
+_orig_chat_budget = agent_mod.llm.chat
+_budget_calls: list[int] = []
+
+
+def _fake_chat_budget(config, messages, **kwargs):
+    _budget_calls.append(1)
+    return SimpleNamespace(ok=True, text="x", finish_reason="stop")
+
+
+try:
+    agent_mod.llm.chat = _fake_chat_budget
+    _late_out = agent_mod.Agent({"llm": {}}, None)._synth("问题", ["[web_search] m"], "", [], 2.0)
+finally:
+    agent_mod.llm.chat = _orig_chat_budget
+check("剩余时间不足时不再调用汇总模型", _late_out == "" and not _budget_calls)
+
+# 11.5 多线索/条件排除题：信号与专项口径随题注入
+_riddle_q = (
+    "I am thinking of a particular television series season. It satisfies the following conditions:\n"
+    "1. This season cast a person (Person B). Person B attended a college...\n"
+    "2. This season featured a television character (Character C)..."
+)
+check("多线索条件题命中信号", signals_mod.wants_riddle(_riddle_q))
+check(
+    "中文编号条件题命中信号",
+    signals_mod.wants_riddle("满足以下条件：\n1、该作品在 2001 年上映\n2、导演出生于北京"),
+)
+check("普通问句不误命中多线索信号", not signals_mod.wants_riddle("2024 年某公司营收是多少？"))
+check("多线索口径随题注入", "多线索/条件排除题" in prompts_mod.query_hints(_riddle_q))
+
+# 11.6 同一上下文重复抓同一地址：成功页回指上文，拦截页直接拒绝
+_orig_fetch = web_fetch_mod.fetch_impl.fetch
+_fetch_count: list[int] = []
+_fake_page: dict = {}
+
+
+def _fake_fetch(url, max_chars=3000, timeout=18, focus=""):
+    _fetch_count.append(1)
+    return dict(_fake_page)
+
+
+try:
+    web_fetch_mod.fetch_impl.fetch = _fake_fetch
+    _fake_page.clear()
+    _fake_page.update(
+        {"ok": True, "title": "AEC", "url": "https://www.aec.gov.au/", "chars": 600,
+         "quality": "high", "text": "正常正文内容 " * 120}
+    )
+    _ctx_dup = ToolContext(query="查询", extra={})
+    _r1 = web_fetch_mod._handle({"url": "https://www.aec.gov.au:443/", "max_chars": 500}, _ctx_dup)
+    _r2 = web_fetch_mod._handle({"url": "https://www.aec.gov.au/", "max_chars": 500}, _ctx_dup)
+    check(
+        "重复抓同一成功地址回指上文且不重复联网",
+        _r1.ok and _r2.ok and "重复抓取" in (_r2.content or "") and len(_fetch_count) == 1,
+        f"count={len(_fetch_count)} content={(_r2.content or '')[:40]}",
+    )
+
+    _fetch_count.clear()
+    _fake_page.clear()
+    _fake_page.update(
+        {"ok": True, "title": "AEC", "url": "https://www.aec.gov.au/", "chars": 600,
+         "quality": "high",
+         "text": "【⚠ 本页疑似反爬/安全拦截页】\nAs a routine security precaution, some services are offline."}
+    )
+    _ctx_block = ToolContext(query="查询", extra={})
+    _b1 = web_fetch_mod._handle({"url": "https://www.aec.gov.au/"}, _ctx_block)
+    _b2 = web_fetch_mod._handle({"url": "https://www.aec.gov.au/", "focus": "votes"}, _ctx_block)
+    check(
+        "重复抓反爬拦截页直接拒绝并提示换来源",
+        _b1.ok and (not _b2.ok) and "反爬拦截" in (_b2.error or "") and len(_fetch_count) == 1,
+        f"count={len(_fetch_count)} err={_b2.error}",
+    )
+finally:
+    web_fetch_mod.fetch_impl.fetch = _orig_fetch
+
+# 11.7 预检索耗时计入整题预算，长表格题跳过预检索
+_orig_registry_cls = index.Registry
+_orig_agent_cls = index.Agent
+
+
+class _DummyRegistry:
+    def __init__(self, config=None):
+        self.config = config
+
+    def load_plugins(self):
+        return self
+
+
+class _DummyAgent:
+    seen: dict = {}
+
+    def __init__(self, config, registry):
+        pass
+
+    def ask(self, query, images=None, on_event=None, deadline_s=None, seed=""):
+        _DummyAgent.seen.update(deadline_s=deadline_s, seed=seed)
+        return {"ok": True, "answer": "短答", "model": "", "usage": {}, "sources": [],
+                "rounds": 1, "events": [], "trace": {"steps": []}}
+
+
+_orig_seed_for_test = index._seed_answer
+
+
+def _slow_seed(config, question, timeout=12.0):
+    time.sleep(0.15)
+    _DummyAgent.seen["seed_timeout"] = timeout
+    return "seed"
+
+
+try:
+    index.Registry = _DummyRegistry
+    index.Agent = _DummyAgent
+    index._seed_answer = _slow_seed
+    _DummyAgent.seen = {}
+    index.run_agent("2024 年某公司营收是多少？", config={"agent": {"use_quick_answer": True}}, deadline_s=150)
+    _short_deadline = _DummyAgent.seen.get("deadline_s") or 0
+    _short_seed_timeout = _DummyAgent.seen.get("seed_timeout") or 0
+    check(
+        "预检索耗时从 agent 时间预算中扣除",
+        140 < _short_deadline < 149.9 and _DummyAgent.seen.get("seed") == "seed",
+        str(_DummyAgent.seen),
+    )
+    check("预检索单次超时受上限约束", _short_seed_timeout <= 12.0, str(_short_seed_timeout))
+    _DummyAgent.seen = {}
+    index.run_agent(_table_q, config={"agent": {"use_quick_answer": True}}, deadline_s=150)
+    check(
+        "长表格题跳过预检索",
+        _DummyAgent.seen.get("seed") == "" and _DummyAgent.seen.get("seed_timeout") is None,
+        str(_DummyAgent.seen),
+    )
+finally:
+    index.Registry = _orig_registry_cls
+    index.Agent = _orig_agent_cls
+    index._seed_answer = _orig_seed_for_test
 
 
 # ---------------------------------------------------------------- 汇总

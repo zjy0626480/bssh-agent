@@ -39,6 +39,19 @@ EXTREME_ITEM_RE = re.compile(
 DOMAIN_QUERY_RE = re.compile(
     r"(?:什么|哪个|哪一|哪些|何种)领域|涉及.{0,8}领域|属于.{0,8}领域|领域(?:是|为)?(?:什么|哪)"
 )
+# 多线索/条件排除题：题干用编号或条件句列出若干线索，需要先定位候选再逐条排除。
+RIDDLE_RE = re.compile(
+    r"satisf(?:y|ies)\s+the\s+following\s+conditions?|"
+    r"meets?\s+(?:all\s+)?(?:of\s+)?(?:the\s+)?(?:following\s+)?conditions?|"
+    r"following\s+(?:conditions?|clues?)|"
+    r"满足(?:以下|下列|上述)条件|符合(?:以下|下列|上述)条件|根据(?:以下|下列)线索|"
+    r"线索[:：]",
+    re.I,
+)
+# 题干用编号逐条给线索（1. ... 2. ... / 1、... 2、...）也算多线索题
+NUMBERED_CLUES_RE = re.compile(
+    r"(?:^|\n)\s*(?:1|一)[.、)）]\s*[^\n]{8,}\n\s*(?:2|二)[.、)）]\s*[^\n]{4,}"
+)
 
 # 时点快照型问题：题干带「截至某日」，问的是会随时间变化的累计数/排名/占比。
 ASOF_Q_RE = re.compile(r"(?:截至|截止到|截止至|截止|截至到)\s*(20\d{2})\s*[年\-/]")
@@ -221,3 +234,11 @@ def wants_specified_source(query: str) -> bool:
 def wants_data_source(query: str) -> bool:
     """题干是否点名了某个网站/数据库/统计表作为数据来源。"""
     return bool(DATA_SOURCE_RE.search(query or ""))
+
+
+def wants_riddle(query: str) -> bool:
+    """题干是否用多条线索/编号条件描述一个待定实体（多线索排除题）。"""
+    text = query or ""
+    if RIDDLE_RE.search(text):
+        return True
+    return bool(NUMBERED_CLUES_RE.search(text))

@@ -13,7 +13,7 @@ import re
 import time
 from typing import Any
 
-from . import ground, llm, prompts, signals
+from . import answers, ground, llm, prompts, signals
 from .registry import Registry
 from .trace import Trace
 from .types import EventBus, ToolContext
@@ -297,6 +297,42 @@ def _single_try_config(config: dict) -> dict:
         return config
 
 
+def _restart_long_output(
+    config: dict,
+    messages: list[dict],
+    user_text: str,
+    timeout: float,
+    max_tokens: int | None,
+    started: float,
+) -> tuple[str, Any, list[dict]]:
+    """长答案开头就是引用碎片（而非表格/清单）时，丢掉碎片从头重出一次。
+
+    不把碎片塞回 assistant 消息让模型"续写"——碎片本身不是答案，接着写只会
+    产出更长的残句。重出与首次汇总共用时间预算。
+    """
+    left = timeout - (time.monotonic() - started) - 2.0
+    if left < 8.0:
+        return "", None, []
+    retry_messages = [
+        messages[0],
+        {
+            "role": "user",
+            "content": user_text
+            + "\n\n注意：上一次输出不完整或只有引用片段，不能作为答案。"
+            "请从头完整输出题干要求的内容：表格必须从表头第一行开始、每行一条记录，"
+            "清单逐条列出；不要只给链接、引用标记或一两句片段。",
+        },
+    ]
+    reply = llm.chat(
+        _single_try_config(config),
+        retry_messages,
+        temperature=0.0,
+        timeout=min(left, 45.0),
+        max_tokens=max_tokens,
+    )
+    return ((reply.text or "").strip() if reply.ok else ""), reply, retry_messages
+
+
 def _continue_cut_output(config: dict, messages: list[dict], text: str, timeout: float,
                          max_tokens: int, started: float) -> str:
     """长表格/清单被输出上限截断时，让模型从断点续写（不重头来）。
@@ -405,14 +441,33 @@ def synth_answer(
         )
     text = (reply.text or "").strip() if reply.ok else ""
     # 长表格/清单写到一半被输出上限截断（finish_reason=length 或代码块/表格行未闭合）：
-    # 接着断点续写，合并成完整答案；短答不做续写。
+    # - 若开头已经是表头/多行清单，接着断点续写，合并成完整答案；
+    # - 若开头只是引用碎片（根本没进入交付形态），丢掉碎片从头重出一次，绝不续写碎片；
+    # 短答不做续写。
     if text and long_output and (
         reply.finish_reason == "length"
         or (not reply.finish_reason and _looks_cut(text))
     ):
-        text = _continue_cut_output(
-            config, messages, text, timeout, min(max_tokens or 4000, 4000), started
-        )
+        if answers.looks_fragment_start(text, query):
+            restarted, restart_reply, retry_messages = _restart_long_output(
+                config, messages, user_text, timeout, max_tokens, started
+            )
+            if restarted:
+                text = restarted
+                finish = getattr(restart_reply, "finish_reason", "")
+                if finish == "length" or (not finish and _looks_cut(text)):
+                    text = _continue_cut_output(
+                        config,
+                        retry_messages,
+                        text,
+                        timeout,
+                        min(max_tokens or 4000, 4000),
+                        started,
+                    )
+        else:
+            text = _continue_cut_output(
+                config, messages, text, timeout, min(max_tokens or 4000, 4000), started
+            )
     return text
 
 
@@ -583,6 +638,8 @@ def _weak_answer(answer: str, query: str) -> bool:
     if any(marker in text or marker in lowered for marker in _WEAK_MARKERS):
         return True
     if _placeholder_only_table(text):
+        return True
+    if answers.looks_broken_answer(text, query):
         return True
     if _wants_number(query) and not re.search(r"\d", text):
         return True
@@ -864,7 +921,7 @@ def _flatten_image_messages(messages: list[dict]) -> bool:
 
 def _tool_budget(agent_cfg: dict, long_output: bool) -> tuple[int, int]:
     """单题允许的 ReAct 轮次与工具调用次数；表格/清单题要逐个主体核对，放宽上限。"""
-    max_rounds = int(agent_cfg.get("max_rounds", 6))
+    max_rounds = int(agent_cfg.get("max_rounds", 7))
     max_calls = int(agent_cfg.get("max_tool_calls", 12))
     if long_output:
         max_rounds = max(max_rounds, int(agent_cfg.get("long_max_rounds", 8) or 8))
@@ -901,7 +958,10 @@ class Agent:
         cap = 90.0 if (max_tokens and max_tokens > 4096) else 60.0
         timeout = cap
         if remaining is not None:
-            timeout = max(15.0, min(cap, remaining - 5.0))
+            # 时间已到就不再发一轮必超时的调用（平台 180s 是硬限制，超时整题 0 分）
+            if remaining <= 4.0:
+                return ""
+            timeout = max(3.0, min(cap, remaining - 2.0))
         return synth_answer(
             self.config,
             query,
@@ -957,8 +1017,9 @@ class Agent:
         agent_cfg = self.config.get("agent", {}) or {}
         max_rounds, max_calls = _tool_budget(agent_cfg, long_output)
         # 长答案的汇总要写出整张表并留出续写时间：探索阶段提前收尾，
-        # 把最后 80s 留给汇总；短答留 15s 余量即可。
-        explore_reserve = 80.0 if long_output else 15.0
+        # 把最后 80s 留给汇总；短答留 28s 余量给最终归纳（旧值 15s 在复杂题上
+        # 只剩十几秒，常在汇总阶段被时间截断成空或半句）。
+        explore_reserve = 80.0 if long_output else 28.0
         explore_deadline = (
             deadline - explore_reserve if deadline is not None else None
         )
@@ -1449,16 +1510,22 @@ class Agent:
             # 汇总模型偶发空返回（长材料/图题）：换一份更短的材料再试一次，
             # 仍空就从已抓到的正文里取一句带具体值的候选，不生成新事实。
             short = compose_material(evidence[-4:], limit=3200)
+            retry_timeout = 20.0
+            if remain is not None:
+                retry_timeout = min(max(remain - 2.0, 0.0), 20.0)
             try:
-                final_text = self._synth(
-                    query,
-                    [short] if short else evidence,
-                    own_answer,
-                    context.images,
-                    min(remain, 20.0) if remain is not None else 20.0,
-                    extra=synth_notes,
-                    max_tokens=synth_max_tokens,
-                )
+                if retry_timeout > 4.0:
+                    final_text = self._synth(
+                        query,
+                        [short] if short else evidence,
+                        own_answer,
+                        context.images,
+                        retry_timeout,
+                        extra=synth_notes,
+                        max_tokens=synth_max_tokens,
+                    )
+                else:
+                    final_text = ""
             except Exception:
                 final_text = ""
             if not final_text:
@@ -1548,6 +1615,12 @@ class Agent:
                 fields = ["学校"]
             else:
                 fields = ["细节"]
+            weak_note = synth_notes
+            if answers.looks_broken_answer(final_text, query):
+                weak_note = (
+                    f"{synth_notes}\n上一版答案只是不完整的片段/引用链接，不能作为答案。"
+                    "请重新按题干要求输出完整结论；表格从表头第一行开始完整列出所有行。"
+                ).strip()
             bus.emit("round", "running", f"答案未落地，再补一轮：{fields[0]}", round=round_no + 1)
             planned = plan_queries(self.config, query, evidence, fields) if (
                 not explore_deadline or explore_deadline - time.monotonic() > 40
@@ -1561,13 +1634,24 @@ class Agent:
                 remain = (deadline - time.monotonic()) if deadline else None
                 retry = self._synth(
                     query, evidence, own_answer, context.images, remain,
-                    extra=synth_notes, max_tokens=synth_max_tokens
+                    extra=weak_note, max_tokens=synth_max_tokens
                 )
                 if retry:
                     retry, _ = ground.check(retry, _verify_material(evidence), query)
-                    if retry:
+                    if retry and not answers.looks_broken_answer(retry, query):
                         final_text = retry
                         trace.counters["weak_retry"] = 1
+
+        # 兜底：最终答案仍是引用碎片（如 "]](https://...)"）时，不要把碎片交出去。
+        # 优先用模型自己的作答，其次从材料里取一句带值的候选。
+        if answers.looks_broken_answer(final_text, query):
+            candidates = [own_answer, _fallback_from_evidence(query, evidence) if evidence else ""]
+            for candidate in candidates:
+                candidate = (candidate or "").strip()
+                if candidate and not answers.looks_broken_answer(candidate, query):
+                    final_text = candidate
+                    trace.counters["broken_answer_fallback"] = 1
+                    break
 
         ok = bool(final_text)
         bus.emit("answer", "ok" if ok else "error", "证据汇总完成" if ok else "没有可用材料")

@@ -202,6 +202,23 @@ def _is_page_series(urls: list[str]) -> bool:
     return "#" in path or any(value == "#" for _, value in query)
 
 
+def _url_key(url: str) -> tuple:
+    """同一地址的归一化键：忽略协议、默认端口、末尾斜杠与 #锚点。"""
+    parsed = urlparse((url or "").strip())
+    host = (parsed.hostname or "").lower()
+    try:
+        port = parsed.port
+    except ValueError:
+        port = None
+    if port and port not in (80, 443):
+        host = f"{host}:{port}"
+    path = parsed.path or "/"
+    if path != "/":
+        path = path.rstrip("/")
+    query = tuple(sorted(parse_qsl(parsed.query, keep_blank_values=True)))
+    return host, path, query
+
+
 def _handle(args: dict, ctx) -> ToolResult:
     urls: list[str] = []
     if isinstance(args.get("urls"), list):
@@ -226,6 +243,40 @@ def _handle(args: dict, ctx) -> ToolResult:
     urls = urls[: 8 if all_pages else 5]
     single = len(urls) == 1
 
+    # 同一上下文里重复抓同一地址（尤其反爬拦截页）不产生新证据，还白烧工具次数与 token：
+    # 拦截页直接拒绝并提示换来源；已成功的同一地址+同一 focus 直接回指上文结果。
+    seen: dict | None = None
+    if ctx is not None and isinstance(getattr(ctx, "extra", None), dict):
+        seen = ctx.extra.setdefault("web_fetch_seen", {})
+    key = _url_key(urls[0]) if single else ()
+    if seen is not None and single:
+        prev = seen.get(key)
+        if isinstance(prev, dict):
+            if prev.get("blocked"):
+                return ToolResult(
+                    ok=False,
+                    error="该地址已抓取过且是反爬拦截/错误页，重复抓取不会得到正文：请改用该站"
+                    "具体数据页、公开接口、下载文件或 web_archive 历史快照，不要再次抓同一地址",
+                    data={"page": {"ok": False, "url": urls[0], "blocked": True}},
+                )
+            if prev.get("focus") == focus:
+                snippet = (prev.get("snippet") or "").strip()
+                content = (
+                    f"【重复抓取】该地址已在上文抓取过（{prev.get('title') or '无标题'} · "
+                    f"{prev.get('chars') or 0} 字 · {prev.get('quality') or ''}），"
+                    "重复抓取不会得到新内容；请直接使用上文结果，或换其他来源/地址。"
+                )
+                if snippet:
+                    # 历史被压缩时旧工具输出可能已不在上下文里：带上开头摘要兜底
+                    content += f"\n该页开头摘要：{snippet[:600]}"
+                return ToolResult(
+                    ok=True,
+                    content=content,
+                    data={"page": {"ok": True, "url": urls[0], "title": prev.get("title") or "",
+                                   "chars": prev.get("chars") or 0, "quality": prev.get("quality") or "",
+                                   "text": ""}},
+                )
+
     if single:
         page = fetch_impl.fetch(urls[0], max_chars=max_chars, timeout=timeout, focus=focus)
     elif all_pages:
@@ -247,11 +298,25 @@ def _handle(args: dict, ctx) -> ToolResult:
     # 反爬拦截页（"Security Verification"、验证码壳）只有几十字，
     # 当成功返回会污染证据，明确标成失败让模型换来源
     if int(page.get("chars") or 0) < 150:
+        if seen is not None and single:
+            seen[key] = {"blocked": True, "focus": focus, "title": page.get("title") or "",
+                         "chars": int(page.get("chars") or 0), "quality": page.get("quality") or ""}
         return ToolResult(
             ok=False,
             error=f"正文过少（{page.get('chars')} 字），页面可能被反爬拦截，请换来源",
             data={"page": page},
         )
+    if seen is not None and single:
+        page_text = page.get("text") or ""
+        blocked = "【⚠" in page_text or bool(fetch_impl._blocked_page_block(page_text))
+        seen[key] = {
+            "blocked": blocked,
+            "focus": focus,
+            "title": page.get("title") or "",
+            "chars": int(page.get("chars") or 0),
+            "quality": page.get("quality") or "",
+            "snippet": page_text[:600],
+        }
     header = f"{page.get('title') or '(无标题)'} · {page.get('chars')} 字 · {page.get('quality')}"
     # 回填给模型的正文留够事实即可：整页塞进上下文会让多轮对话的 token 成倍膨胀
     body = _clip_text(page.get("text") or "", CONTENT_LIMIT)

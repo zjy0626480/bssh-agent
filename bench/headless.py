@@ -39,6 +39,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
 # 提示词单源维护：与 DEFAULT_SYSTEM 共用 core.prompts 里的工作方式与输出约束片段。
+from core import answers  # noqa: E402
 from core import prompts  # noqa: E402
 
 # 单题时间预算：平台给 180s，留 30s 给上传
@@ -89,7 +90,7 @@ def _short_is_cut_prefix(short: str, raw: str) -> bool:
     """
     if not short or not raw:
         return False
-    if len(raw) <= len(short) or len(raw) > 400 or not raw.startswith(short):
+    if len(raw) <= len(short) or len(raw) > 1200 or not raw.startswith(short):
         return False
     if short[-1] in "。.!！?？;；":
         return False
@@ -109,6 +110,7 @@ def pick_final_answer(result: dict, prompt: str = "") -> str:
         (answer_obj if isinstance(answer_obj, str) else (answer_obj or {}).get("text") or "")
         .strip()
     )
+    raw = answers.clean_answer_text(raw, prompt)
     try:
         from core import signals
 
@@ -118,6 +120,7 @@ def pick_final_answer(result: dict, prompt: str = "") -> str:
     if long_output and raw:
         return raw
     short = (result.get("short_answer") or "").strip()
+    short = answers.clean_answer_text(short, prompt) if short else ""
     if short:
         if _short_is_cut_prefix(short, raw):
             return raw
