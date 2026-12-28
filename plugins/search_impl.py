@@ -533,9 +533,14 @@ def _english_content_query(text: str, limit: int = 100) -> str:
     words = re.findall(r"[A-Za-z0-9][A-Za-z0-9'’._+\-]*", text or "")
     kept: list[str] = []
     for word in words:
-        lowered = word.lower().strip("'’.")
-        if lowered in _EN_QUESTION_WORDS or len(word) < 2:
+        word = word.strip(".,;:!?")
+        if len(word) < 2:
             continue
+        lowered = word.lower().strip("'’.")
+        if lowered in _EN_QUESTION_WORDS or lowered in _EN_STOPWORDS:
+            # 全大写缩写（WHO/US/UN）即使撞上疑问词/功能词也要保留：它往往是题干主体
+            if not (word.isupper() and len(word) >= 2 and lowered not in _EN_BASE_FUNCTION):
+                continue
         if word not in kept:
             kept.append(word)
     joined = " ".join(kept)

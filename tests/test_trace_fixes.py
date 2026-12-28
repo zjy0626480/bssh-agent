@@ -1917,9 +1917,18 @@ check(
     len(_en_dirs) <= 3,
     str([(l, q[:20]) for l, q in _en_dirs]),
 )
-_who_dirs = _search_mod.plan_directions("WHO director general", "WHO director general")
+_who_q = "Who is the WHO Director-General and which country is he from?"
+_who_dirs = _search_mod.plan_directions(_who_q, _who_q)
 _who_all = " ".join(q for _l, q in _who_dirs)
-check("全大写缩写 WHO 不被当功能词丢掉", "who" in _who_all.lower(), _who_all)
+_who_content = dict(_who_dirs).get("实词", "")
+check(
+    "全大写缩写 WHO 不被当功能词丢掉（含实词方向）",
+    "who" in _who_all.lower()
+    and "WHO" in _who_content
+    and "he" not in _who_content.lower().split()
+    and "which" not in _who_content.lower().split(),
+    f"{_who_all} | 实词={_who_content}",
+)
 check(
     "英文 known 不再误触发时效检索",
     not _search_mod.is_fresh_query("Which actor is known for the role?")
